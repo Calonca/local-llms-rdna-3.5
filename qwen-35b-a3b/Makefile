@@ -7,16 +7,20 @@ CLANG_GPU ?= clang
 LLD_GPU   ?= $(shell command -v ld.lld >/dev/null 2>&1 && echo ld.lld || echo "zig ld.lld")
 READELF   ?= llvm-readelf
 
-.PHONY: all clean kernels verify-spills runtime
+ENGINE_OBJS := build/hsa_rt.o build/drm_rt.o build/tokenizer.o build/ple_cache.o build/dflash2.o \
+               build/qwen4_engine.o build/qwen4_engine_cpu.o build/qwen4_engine_load.o \
+               build/qwen4_engine_state.o build/qwen4_engine_forward.o build/qwen4_engine_sample.o
 
-all: build/qwen4_kernels.hsaco verify-spills runtime
+.PHONY: all clean kernels verify-spills engine
+
+all: build/qwen4_kernels.hsaco verify-spills build/q4pack engine
 
 build:
 	mkdir -p build
 
 kernels: build/qwen4_kernels.hsaco
 
-runtime: build/hsa_rt.o build/drm_rt.o
+engine: $(ENGINE_OBJS)
 
 KERNEL_SRCS := $(wildcard kernels/*.cl)
 
@@ -28,11 +32,14 @@ verify-spills: build/qwen4_kernels.hsaco
 	@spills=$$($(READELF) --notes build/qwen4_kernels.hsaco | awk '/\.name:/{n=$$2} /\.private_segment_fixed_size:/{if ($$2+0 != 0) { printf "%s prv=%s\n", n, $$2; bad++ }} END{exit (bad>0)}'); \
 	if [ $$? -ne 0 ]; then echo "ERROR: register spills detected:"; echo "$$spills"; exit 1; else echo "OK: all kernels have private_segment_fixed_size == 0 (prv=0B)"; fi
 
-build/hsa_rt.o: src/hsa_rt.c src/hsa_rt.h | build
-	$(CC) $(CFLAGS) -c src/hsa_rt.c -o build/hsa_rt.o
+build/q4pack: src/q4pack.c src/q4f_format.h src/iq_tables.h | build
+	$(CC) $(CFLAGS) src/q4pack.c -o build/q4pack -lm
 
-build/drm_rt.o: src/drm_rt.c src/hsa_rt.h | build
-	$(CC) $(CFLAGS) -c src/drm_rt.c -o build/drm_rt.o
+build/qwen4_engine%.o: src/qwen4_engine%.c src/qwen4_engine.h src/qwen4_engine_internal.h src/q4f_format.h src/dflash2.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/%.o: src/%.c | build
+	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	rm -rf build/*.o build/qwen4_kernels.hsaco
+	rm -rf build/*.o build/q4pack build/qwen4_kernels.hsaco
