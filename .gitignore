@@ -1,0 +1,18 @@
+# Build outputs
+build/
+*.o
+*.a
+*.so
+*.hsaco
+
+# Model weights and packed checkpoints (never commit weights)
+*.gguf
+*.q4f
+*.bin
+*.safetensors
+
+# Logs and editor swap files
+*.log
+*.tmp
+*~
+.DS_Store
