@@ -1,0 +1,45 @@
+CC      ?= gcc
+CFLAGS  ?= -O3 -march=native -fopenmp -Wall -Wextra -Wno-unused-function -Isrc
+LDFLAGS ?= -lm -ldl -lpthread
+
+GPU_ARCH  ?= gfx1150
+CLANG_GPU ?= clang
+LLD_GPU   ?= $(shell command -v ld.lld >/dev/null 2>&1 && echo ld.lld || echo "zig ld.lld")
+READELF   ?= llvm-readelf
+
+ENGINE_OBJS := build/hsa_rt.o build/drm_rt.o build/tokenizer.o build/ple_cache.o build/dflash2.o \
+               build/qwen4_engine.o build/qwen4_engine_cpu.o build/qwen4_engine_load.o \
+               build/qwen4_engine_state.o build/qwen4_engine_forward.o build/qwen4_engine_sample.o
+
+.PHONY: all clean kernels verify-spills engine
+
+all: build/qwen4_kernels.hsaco verify-spills build/q4pack engine
+
+build:
+	mkdir -p build
+
+kernels: build/qwen4_kernels.hsaco
+
+engine: $(ENGINE_OBJS)
+
+KERNEL_SRCS := $(wildcard kernels/*.cl)
+
+build/qwen4_kernels.hsaco: $(KERNEL_SRCS) src/iq_tables.h | build
+	$(CLANG_GPU) -x cl --target=amdgcn-amd-amdhsa -mcpu=$(GPU_ARCH) -nogpulib -O3 -Isrc -Ikernels -c kernels/qwen4_kernels.cl -o build/qwen4_kernels.o
+	$(LLD_GPU) -shared build/qwen4_kernels.o -o build/qwen4_kernels.hsaco
+
+verify-spills: build/qwen4_kernels.hsaco
+	@spills=$$($(READELF) --notes build/qwen4_kernels.hsaco | awk '/\.name:/{n=$$2} /\.private_segment_fixed_size:/{if ($$2+0 != 0) { printf "%s prv=%s\n", n, $$2; bad++ }} END{exit (bad>0)}'); \
+	if [ $$? -ne 0 ]; then echo "ERROR: register spills detected:"; echo "$$spills"; exit 1; else echo "OK: all kernels have private_segment_fixed_size == 0 (prv=0B)"; fi
+
+build/q4pack: src/q4pack.c src/q4f_format.h src/iq_tables.h | build
+	$(CC) $(CFLAGS) src/q4pack.c -o build/q4pack -lm
+
+build/qwen4_engine%.o: src/qwen4_engine%.c src/qwen4_engine.h src/qwen4_engine_internal.h src/q4f_format.h src/dflash2.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/%.o: src/%.c | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+clean:
+	rm -rf build/*.o build/q4pack build/qwen4_kernels.hsaco
