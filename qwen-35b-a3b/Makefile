@@ -7,22 +7,19 @@ CLANG_GPU ?= clang
 LLD_GPU   ?= $(shell command -v ld.lld >/dev/null 2>&1 && echo ld.lld || echo "zig ld.lld")
 READELF   ?= llvm-readelf
 
+KERNEL_SRCS := $(wildcard kernels/*.cl)
 ENGINE_OBJS := build/hsa_rt.o build/drm_rt.o build/tokenizer.o build/ple_cache.o build/dflash2.o \
                build/qwen4_engine.o build/qwen4_engine_cpu.o build/qwen4_engine_load.o \
                build/qwen4_engine_state.o build/qwen4_engine_forward.o build/qwen4_engine_sample.o
 
-.PHONY: all clean kernels verify-spills engine
+.PHONY: all clean kernels verify-spills
 
-all: build/qwen4_kernels.hsaco verify-spills build/q4pack engine
+all: build/qwen4_kernels.hsaco verify-spills build/q4pack build/qwen4-server build/test_engine
 
 build:
 	mkdir -p build
 
 kernels: build/qwen4_kernels.hsaco
-
-engine: $(ENGINE_OBJS)
-
-KERNEL_SRCS := $(wildcard kernels/*.cl)
 
 build/qwen4_kernels.hsaco: $(KERNEL_SRCS) src/iq_tables.h | build
 	$(CLANG_GPU) -x cl --target=amdgcn-amd-amdhsa -mcpu=$(GPU_ARCH) -nogpulib -O3 -Isrc -Ikernels -c kernels/qwen4_kernels.cl -o build/qwen4_kernels.o
@@ -38,8 +35,29 @@ build/q4pack: src/q4pack.c src/q4f_format.h src/iq_tables.h | build
 build/qwen4_engine%.o: src/qwen4_engine%.c src/qwen4_engine.h src/qwen4_engine_internal.h src/q4f_format.h src/dflash2.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
+build/qwen4_server.o: src/qwen4_server.c src/qwen4_engine.h src/qwen4_vision.h src/q4f_format.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/qwen4_vision.o: src/qwen4_vision.c src/qwen4_vision.h src/stb_image.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/test_engine.o: src/test_engine.c src/qwen4_engine.h src/q4f_format.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/bench_kernels.o: src/bench_kernels.c src/hsa_rt.h src/q4f_format.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
 build/%.o: src/%.c | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
+build/qwen4-server: build/qwen4_server.o build/qwen4_vision.o $(ENGINE_OBJS) | build
+	$(CC) $(CFLAGS) build/qwen4_server.o build/qwen4_vision.o $(ENGINE_OBJS) -o build/qwen4-server $(LDFLAGS)
+
+build/test_engine: build/test_engine.o $(ENGINE_OBJS) | build
+	$(CC) $(CFLAGS) build/test_engine.o $(ENGINE_OBJS) -o build/test_engine $(LDFLAGS)
+
+build/bench_kernels: build/bench_kernels.o build/hsa_rt.o build/drm_rt.o | build
+	$(CC) $(CFLAGS) build/bench_kernels.o build/hsa_rt.o build/drm_rt.o -o build/bench_kernels $(LDFLAGS)
+
 clean:
-	rm -rf build/*.o build/q4pack build/qwen4_kernels.hsaco
+	rm -rf build/*.o build/q4pack build/qwen4-server build/test_engine build/bench_kernels build/qwen4_kernels.hsaco
