@@ -1471,12 +1471,30 @@ typedef struct {
     uint32_t            max_tokens;
     uint32_t            gen_toks;
     double              gen_t0;
+
+    /* SSE keepalive during long prefills (throttled comment pings) */
+    double              last_hb_s;
 } gen_stream_ctx;
 
 static void server_prefill_cb(uint32_t done_tok, uint32_t total_tok, double elapsed_ms, void *ud) {
     gen_stream_ctx *ctx = (gen_stream_ctx *)ud;
     double tps = (done_tok > 0 && elapsed_ms > 1.0) ? ((double)done_tok / (elapsed_ms * 1e-3)) : 0.0;
     write_progress_json("reading", ctx->req_seq, done_tok, total_tok, ctx->cached_toks, tps);
+    /* SSE keepalive: emit a ':' comment line (ignored by all SSE clients) so the
+     * client / intermediate proxies never see an idle gap longer than ~5s during
+     * long prefills. Without this, clients with a 300s read timeout drop the
+     * connection mid-prefill and the request is marked aborted after prefill. */
+    if (ctx->stream && !ctx->aborted) {
+        double now = srv_mono_s();
+        if (now - ctx->last_hb_s >= 5.0) {
+            ctx->last_hb_s = now;
+            char hb[160];
+            double tps_fmt = (tps > 99999.0) ? 99999.0 : tps; /* clamp so %f can't overflow the buffer */
+            int hl = snprintf(hb, sizeof(hb), ": prefill %u/%u tok %.1f t/s\n\n",
+                              done_tok, total_tok, tps_fmt);
+            if (hl > 0 && !send_all(ctx->fd, hb, (size_t)hl)) ctx->aborted = true;
+        }
+    }
 }
 
 static bool sse_send_delta(gen_stream_ctx *ctx, const char *field, const char *text, size_t n) {
@@ -2066,10 +2084,15 @@ static void handle_chat_completions(server_state *st, int cfd, const sbuf *body)
 
     const q4f_header *hdr = qwen4_get_header(st->eng);
     (void)hdr;
-    /* Keep within engine max_ctx */
-    uint32_t max_ctx_safe = 16384;
+    /* Keep within engine max_ctx. Query the engine's ACTUAL effective limit so the
+     * server guard can never admit a prompt the engine would heap-overflow on. */
+    uint32_t max_ctx_safe = qwen4_get_max_ctx(st->eng);
+    if (max_ctx_safe == 0u) max_ctx_safe = 16384;
     const char *env_ctx = getenv("Q4_SERVER_CTX");
-    if (env_ctx && atoi(env_ctx) > 512) max_ctx_safe = (uint32_t)atoi(env_ctx);
+    if (env_ctx && atoi(env_ctx) > 512) {
+        uint32_t req = (uint32_t)atoi(env_ctx);
+        if (req < max_ctx_safe) max_ctx_safe = req;
+    }
 
     if (prompt_toks.len + 16 >= max_ctx_safe) {
         char err[256];
@@ -2103,6 +2126,7 @@ static void handle_chat_completions(server_state *st, int cfd, const sbuf *body)
     gctx.tools = jobj_get(&req, "tools");
     gctx.has_tools = (gctx.tools && gctx.tools->type == J_ARR && gctx.tools->count > 0);
     gctx.in_think = (strcmp(effort, "off") != 0);
+    gctx.last_hb_s = srv_mono_s();
     sb_init(&gctx.tc_buf, 256);
     sb_init(&gctx.tc_cur_name, 64);
     sb_init(&gctx.tc_cur_key, 64);

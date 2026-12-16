@@ -1344,10 +1344,19 @@ int main(int argc, char **argv) {
         const gguf_tensor *g = &gt[si];
         const uint8_t *src_ptr = m1 + s1_data_off + g->offset;
 
-        /* Direct byte copy for preserved exact IQ / Q5_K / Q6_K / Q4_K / IQ4_XS / F32 tensors */
-        if ((od->type >= Q4F_T_Q5_K && od->type <= Q4F_T_IQ3_S) ||
-            (od->type >= Q4F_T_Q6_K && od->type <= Q4F_T_IQ4_XS) ||
-            (od->type == Q4F_T_F32 && g->ggml_type == 0)) {
+        /* Direct byte copy for preserved exact IQ / Q5_K / Q6_K / Q4_K / IQ4_XS / F32 tensors.
+         * Only when the SOURCE ggml_type actually matches the target q4f format's native GGML
+         * counterpart; otherwise fall through to dequant+requant (e.g. output.weight Q8_0 -> Q5_K). */
+        static const uint32_t q4f_to_ggml[] = {
+            [Q4F_T_Q5_K] = 13, [Q4F_T_IQ1_S] = 19, [Q4F_T_IQ1_M] = 29,
+            [Q4F_T_IQ2_XXS] = 16, [Q4F_T_IQ2_XS] = 17, [Q4F_T_IQ2_S] = 22,
+            [Q4F_T_IQ3_XXS] = 18, [Q4F_T_IQ3_S] = 21,
+            [Q4F_T_Q6_K] = 14, [Q4F_T_Q4_K] = 12, [Q4F_T_IQ4_XS] = 23,
+        };
+        bool exact_copy = (od->type == Q4F_T_F32 && g->ggml_type == 0);
+        if (!exact_copy && od->type <= Q4F_T_IQ4_XS && q4f_to_ggml[od->type] != 0)
+            exact_copy = (g->ggml_type == q4f_to_ggml[od->type]);
+        if (exact_copy) {
             assert(od->nbytes == g->nbytes);
             memcpy(dst_ptr, src_ptr, (size_t)od->nbytes);
             continue;

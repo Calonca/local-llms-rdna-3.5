@@ -281,7 +281,8 @@ struct qwen4_engine {
 
 #define Q4_KV_PAGE_SHIFT    11u
 #define Q4_KV_PAGE_TOKENS   2048u
-#define Q4_KV_MAX_PAGES     64u         /* 64 * 2048 = 131,072 tokens (128k) */
+#define Q4_KV_MAX_PAGES     64u         /* legacy fixed page count (superseded by dynamic table below) */
+#define Q4_KV_MAX_CTX_TOKENS 1048576u   /* model native context_length; KV page table is dynamically sized */
 #define Q4_KV_LAYER_STRIDE  2359296u    /* 2.25 MiB per layer per page (Q8_0 K + Q8_0 V + FP16 idx_k_pool) */
 #define Q4_KV_PAGE_BYTES    (11ULL * Q4_KV_LAYER_STRIDE) /* 25,952,256 B = 24.75 MiB/page (1.55 GiB @ 128k) */
 #define Q4_KV_KEEP_WARM     4u          /* Keep 4 warm pages (8k tok, 80 MiB) on reset */
@@ -289,8 +290,8 @@ struct qwen4_engine {
 
     /* KV & Indexer caches (11 full-attn layers: 0..9 trunk, 10 = blk.40 MTP) */
     uint8_t        kv_paged;       /* 1 = lazy paged Q8_0 K + Q4_1 V (default); 0 = legacy dense FP16 */
-    uint8_t       *kv_pages[Q4_KV_MAX_PAGES];
-    uint64_t      *d_kv_pages;     /* [Q4_KV_MAX_PAGES] GPU pointer table (cached GTT) */
+    uint8_t      **kv_pages;       /* [max_kv_pages] dynamic page pointer table (calloc'd at create) */
+    uint64_t      *d_kv_pages;     /* [max_kv_pages] GPU pointer table (cached GTT) */
     uint32_t       n_kv_pages;
     uint32_t       max_kv_pages;
     uint16_t      *k_cache[11];    /* legacy dense [max_ctx, 2, 256] fp16 */

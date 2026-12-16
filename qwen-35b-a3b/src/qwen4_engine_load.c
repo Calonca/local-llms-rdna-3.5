@@ -359,12 +359,15 @@ qwen4_engine *qwen4_create(const qwen4_cfg *cfg) {
     e->max_ctx = cfg->max_ctx ? cfg->max_ctx : 131072;
     const char *ev_kvp = getenv("Q4_KV_PAGED");
     e->kv_paged = (ev_kvp && atoi(ev_kvp) == 0) ? 0u : 1u;
-    if (e->kv_paged && e->max_ctx > Q4_KV_MAX_PAGES * Q4_KV_PAGE_TOKENS) {
-        e->max_ctx = Q4_KV_MAX_PAGES * Q4_KV_PAGE_TOKENS;
+    /* Clamp to model native context_length instead of the legacy 64-page/128K cap.
+     * KV pages are lazy-allocated, so a larger cap costs nothing until actually used. */
+    if (e->max_ctx > Q4_KV_MAX_CTX_TOKENS) {
+        fprintf(stderr, "[qwen4] WARNING: --ctx %u exceeds model context_length %u, clamping\n",
+                e->max_ctx, Q4_KV_MAX_CTX_TOKENS);
+        e->max_ctx = Q4_KV_MAX_CTX_TOKENS;
     }
     e->max_kv_pages = (e->max_ctx + Q4_KV_PAGE_TOKENS - 1u) >> Q4_KV_PAGE_SHIFT;
     if (e->max_kv_pages == 0u) e->max_kv_pages = 1u;
-    if (e->max_kv_pages > Q4_KV_MAX_PAGES) e->max_kv_pages = Q4_KV_MAX_PAGES;
 
     if (hsa_rt_init(&e->hsa) != 0) { free(e); return NULL; }
     int nk = hsa_rt_load_hsaco(&e->hsa, cfg->hsaco_path);
@@ -720,8 +723,14 @@ qwen4_engine *qwen4_create(const qwen4_cfg *cfg) {
      *     plus a 64-token ring idx_k_raw (176 KiB total) -> supports 128k context in <= 1.25 GiB (20 MiB startup)
      *   - Legacy FP16 dense mode (Q4_KV_PAGED=0): pre-allocates full dense FP16 caches. */
     if (e->kv_paged) {
-        e->d_kv_pages = hsa_rt_alloc_device(&e->hsa, Q4_KV_MAX_PAGES * sizeof(uint64_t), false);
-        memset(e->d_kv_pages, 0, Q4_KV_MAX_PAGES * sizeof(uint64_t));
+        e->kv_pages    = calloc(e->max_kv_pages, sizeof(uint8_t *));
+        e->d_kv_pages  = hsa_rt_alloc_device(&e->hsa, (size_t)e->max_kv_pages * sizeof(uint64_t), false);
+        if (!e->kv_pages || !e->d_kv_pages) {
+            fprintf(stderr, "[qwen4] FATAL: failed allocating KV page table (%u pages)\n", e->max_kv_pages);
+            qwen4_destroy(e);
+            return NULL;
+        }
+        memset(e->d_kv_pages, 0, (size_t)e->max_kv_pages * sizeof(uint64_t));
         for (int a = 0; a < 11; a++) {
             e->idx_k_raw[a] = hsa_rt_alloc_device(&e->hsa, Q4_IDX_RAW_RING * 128u * sizeof(uint16_t), false);
             memset(e->idx_k_raw[a], 0, Q4_IDX_RAW_RING * 128u * sizeof(uint16_t));
@@ -871,6 +880,7 @@ void qwen4_destroy(qwen4_engine *e) {
     free(e->w_allocs);
     hsa_rt_free(&e->hsa, e->rope_cs);
     for (uint32_t pg = 0; pg < e->n_kv_pages; pg++) hsa_rt_free(&e->hsa, e->kv_pages[pg]);
+    free(e->kv_pages);
     hsa_rt_free(&e->hsa, e->d_kv_pages);
     for (int a = 0; a < 11; a++) {
         hsa_rt_free(&e->hsa, e->k_cache[a]); hsa_rt_free(&e->hsa, e->v_cache[a]);
@@ -945,10 +955,8 @@ void qwen4_destroy(qwen4_engine *e) {
     dflash2_destroy(e->dflash);
     ple_cache_destroy(e->ple);
     q4_tok_free(e->tok);
-    if (e->q4f_map) munmap((void *)e->q4f_map, e->q4f_sz);
-    if (e->q4f_fd >= 0) close(e->q4f_fd);
-    munmap((void *)e->s1_map, e->s1_sz);
-    close(e->s1_fd);
+    if (e->q4f_map) { munmap((void *)e->q4f_map, e->q4f_sz); close(e->q4f_fd); }
+    if (e->s1_map) { munmap((void *)e->s1_map, e->s1_sz); close(e->s1_fd); }
     hsa_rt_shutdown(&e->hsa);
     free(e);
 }
