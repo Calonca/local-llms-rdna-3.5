@@ -2026,19 +2026,20 @@ static void handle_chat_completions(server_state *st, int cfd, const sbuf *body)
      * and identical <tool_call> loops */
     bool auto_think_only_pen = false;
     if (strcmp(effort, "off") != 0 && !has_pp && !has_fp) {
-        scfg.presence_penalty  = 0.4f;
+        scfg.presence_penalty  = 0.8f;
         scfg.frequency_penalty = 0.0f;
+        if (!jv_rln) scfg.repeat_last_n = 256;
         auto_think_only_pen    = true;
     }
-    /* Long-phrase thinking-only assistant DRY anti-loop (min_len=12):
-     * NEVER fires on short domain identifiers/paths (e.g. "pkg/base", file paths) and NEVER
-     * touches post-</think> code/tool_calls, while cleanly breaking >=12-token repeating
-     * <think> loops both within a turn and across turns Overridable via Q4_DRY_MULT / Q4_DRY_THINK_LEN. */
+    /* Thinking-only assistant DRY anti-loop (min_len=6, window=32K):
+     * NEVER touches post-</think> code/tool_calls, while catching repeated >=6-token
+     * recap sentences both within a turn and across earlier assistant turns in the tool loop.
+     * Overridable via Q4_DRY_MULT / Q4_DRY_THINK_LEN. */
     scfg.dry_multiplier = 1.2f;
     scfg.dry_base       = 1.75f;
-    scfg.dry_think_len  = 12;
+    scfg.dry_think_len  = 6;
     scfg.dry_out_len    = 0;
-    scfg.dry_window     = 8192;
+    scfg.dry_window     = 32768;
     const char *env_dry = getenv("Q4_DRY_MULT");
     if (env_dry) scfg.dry_multiplier = (float)atof(env_dry);
     const char *env_dtl = getenv("Q4_DRY_THINK_LEN");
@@ -2061,7 +2062,7 @@ static void handle_chat_completions(server_state *st, int cfd, const sbuf *body)
     scfg.dry_n_asst_spans = n_asst_spans;
     if (dup_tool_loop && !env_dry) {
         scfg.dry_multiplier = 2.0f;
-        scfg.dry_think_len  = 7;
+        scfg.dry_think_len  = 5;
     }
 
     const q4f_header *hdr = qwen4_get_header(st->eng);
