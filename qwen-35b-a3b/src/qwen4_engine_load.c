@@ -541,7 +541,7 @@ qwen4_engine *qwen4_create(const qwen4_cfg *cfg) {
     const char *ev_dq1 = getenv("Q4_DRAFT_Q1F");
     bool skip_draft_q2lm = (ev_dq1 && atoi(ev_dq1) > 0);
     const char *ev_sf16 = getenv("Q4_SSM_FP16");
-    e->ssm_fp16 = (ev_sf16 && atoi(ev_sf16) == 0) ? 0u : 1u;
+    e->ssm_fp16 = (ev_sf16 && atoi(ev_sf16) > 0) ? 1u : 0u;
 
     for (uint32_t i = 0; i < e->hdr.n_tensors; i++) {
         t_slab[i] = -1;

@@ -52,7 +52,7 @@ Pack the shard1 GGUF into the static `.q4f` layout (exact GSQ-RCO IQ MoE + `Q8F`
 ### OpenAI-Compatible HTTP Server
 
 ```sh
-Q4_BACKEND=drm Q4_DF_TREE=2 Q4_DRAFT_Q1F=1 Q4_DRAFT_VOCAB=65536 Q4_SSM_FP16=1 \
+Q4_BACKEND=drm Q4_DF_TREE=2 Q4_DRAFT_Q1F=1 Q4_DRAFT_VOCAB=65536 \
 ./build/qwen4-server \
   --host 127.0.0.1 --port 9931 \
   --alias qwen4-35b \
@@ -71,6 +71,7 @@ With `--lazy --idle-unload 60`, the server listens in standby at 0 MiB GPU memor
 Useful environment variables:
 
 - `Q4_BACKEND=drm|hsa` — select DRM PM4 (default) or HSA fallback
+- `Q4_SSM_FP16=0|1` — Gated DeltaNet recurrent SSM state precision (`0` FP32 default to avoid 30K+ context drift; `1` saves ~61 MiB)
 - `Q4_DRM_DEVICE=/dev/dri/renderD128` — override DRM render node
 - `Q4_VRAM_RESERVE_MB=512` — VRAM headroom reserved for the compositor
 - `Q4_VISION_MAX_PIXELS=589824` — cap resized vision pixels (default `768*768`)
@@ -79,7 +80,7 @@ Useful environment variables:
 ### CLI Engine Test
 
 ```sh
-Q4_BACKEND=drm Q4_DF_TREE=2 Q4_DRAFT_Q1F=1 Q4_DRAFT_VOCAB=65536 Q4_SSM_FP16=1 \
+Q4_BACKEND=drm Q4_DF_TREE=2 Q4_DRAFT_Q1F=1 Q4_DRAFT_VOCAB=65536 \
 Q4_SHARD1=<MODEL_DIR>/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf \
 Q4_NGRAM=<MODEL_DIR>/Qwen4-35B-A3B-ngram-Q8_0.gguf \
 Q4_DFLASH=<MODEL_DIR>/Qwen4-35B-A3B-DFlash2-MXFP4.gguf \
