@@ -387,6 +387,76 @@ static void dequant_row(uint32_t ggml_type, const void *src, float *dst, int64_t
 
 /* ---------------- Hardware-native Q4F / Q8F / Q1F / Q2F quantizers ---------------- */
 
+/* One group of 32 weights as offset + scale * q with q in 0..31: the scale (>= 0) is returned and the
+ * offset (<= 0) goes to *min_out. A few scales are tried, each refined by least squares. */
+static float fit_q5_group(const float *x, float *min_out) {
+    float lo = 0.0f, hi = x[0];
+    for (int i = 0; i < 32; i++) {
+        if (x[i] < lo) lo = x[i];
+        if (x[i] > hi) hi = x[i];
+    }
+    *min_out = lo;
+    if (hi <= lo) return 0.0f;
+    float best_scale = (hi - lo) / 31.0f, best_min = lo, best_err = INFINITY;
+    for (int step = -1; step <= 15; step++) {
+        float inv = (step < 0 ? 31.0f : 30.5f + 0.1f * (float)step) / (hi - lo);
+        float sq = 0, sqq = 0, sx = 0, sqx = 0;
+        for (int i = 0; i < 32; i++) {
+            float q = fminf(31.0f, fmaxf(0.0f, rintf(inv * (x[i] - lo))));
+            sq += q; sqq += q * q; sx += x[i]; sqx += q * x[i];
+        }
+        float det = 32.0f * sqq - sq * sq;
+        if (det <= 0.0f) continue;
+        float scale = (32.0f * sqx - sq * sx) / det, min = (sqq * sx - sq * sqx) / det;
+        if (min > 0.0f) { min = 0.0f; scale = sqx / sqq; }
+        if (scale <= 0.0f) continue;
+        float err = 0;
+        for (int i = 0; i < 32; i++) {
+            float q = fminf(31.0f, fmaxf(0.0f, rintf((x[i] - min) / scale)));
+            float d = min + scale * q - x[i];
+            err += d * d;
+        }
+        if (err < best_err) { best_err = err; best_scale = scale; best_min = min; }
+    }
+    *min_out = best_min;
+    return best_scale;
+}
+
+/* The inverse of dequant_row for Q5_K: 256 weights in 8 groups of 32; scales and offsets have 6 bits. */
+static void quant_row_q5_K(const float *src, ggml_block_q5_K *dst, int64_t k) {
+    for (int64_t b = 0; b < k / 256; b++, src += 256) {
+        ggml_block_q5_K *o = &dst[b];
+        memset(o, 0, sizeof(*o));
+        float scale[8], min[8], max_scale = 0.0f, max_min = 0.0f;
+        for (int g = 0; g < 8; g++) {
+            float m;
+            scale[g] = fit_q5_group(src + g * 32, &m);
+            min[g] = -m;
+            max_scale = fmaxf(max_scale, scale[g]);
+            max_min = fmaxf(max_min, min[g]);
+        }
+        o->d = fp32_to_fp16(max_scale / 63.0f);
+        o->dmin = fp32_to_fp16(max_min / 63.0f);
+        float d = fp16_to_fp32(o->d), dmin = fp16_to_fp32(o->dmin);
+        for (int g = 0; g < 8; g++) {
+            uint8_t ls = d > 0.0f ? (uint8_t)fminf(63.0f, rintf(scale[g] / d)) : 0;
+            uint8_t lm = dmin > 0.0f ? (uint8_t)fminf(63.0f, rintf(min[g] / dmin)) : 0;
+            if (g < 4) { o->scales[g] |= ls; o->scales[g + 4] |= lm; }
+            else {
+                o->scales[g + 4] |= (ls & 15) << 0; o->scales[g - 4] |= (ls >> 4) << 6;
+                o->scales[g + 4] |= (lm & 15) << 4; o->scales[g] |= (lm >> 4) << 6;
+            }
+            float dg = d * ls, mg = dmin * lm;
+            if (dg == 0.0f) continue;
+            for (int i = 0; i < 32; i++) {
+                uint8_t q = (uint8_t)fminf(31.0f, fmaxf(0.0f, rintf((src[g * 32 + i] + mg) / dg)));
+                o->qs[(g / 2) * 32 + i] |= (q & 15) << (4 * (g & 1));
+                o->qh[i] |= (q >> 4) << g;
+            }
+        }
+    }
+}
+
 static void quant_row_q8f(const float *src, q4f_block_q8f *dst, int64_t k, double *se_out, double *ss_out) {
     assert(k % 256 == 0);
     int64_t nb = k / 256;
@@ -1419,6 +1489,23 @@ int main(int argc, char **argv) {
                 }
                 free(row_f);
             }
+        } else if (od->type == Q4F_T_Q5_K) {
+            size_t row_dst_bytes = (size_t)(k / 256) * sizeof(ggml_block_q5_K);
+            #pragma omp parallel
+            {
+                float *row_f = malloc((size_t)k * 4);
+                #pragma omp for schedule(static)
+                for (int64_t r = 0; r < n_rows; r++) {
+                    dequant_row(g->ggml_type, src_ptr + (size_t)r * row_src_bytes, row_f, k);
+                    quant_row_q5_K(row_f, (ggml_block_q5_K *)(dst_ptr + (size_t)r * row_dst_bytes), k);
+                }
+                free(row_f);
+            }
+        } else {
+            /* Never leave a tensor as zeros without a word. */
+            fprintf(stderr, "q4pack: %s: cannot convert ggml type %u to .q4f type %u\n", od->name, g->ggml_type, od->type);
+            unlink(p_out);
+            return 1;
         }
     }
 
