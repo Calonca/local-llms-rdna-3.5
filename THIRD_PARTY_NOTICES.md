@@ -6,7 +6,7 @@ This repository includes or derives tables, data layouts, and code from the foll
 
 ## ggml / llama.cpp
 
-Lookup grids in `qwen-35b-a3b/src/iq_tables.h` (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS` grids and sign tables) and GGUF/GGML quantization block definitions (`Q4_K`, `Q5_K`, `Q6_K`, `IQ*`, `MXFP4`) follow the upstream ggml / llama.cpp format and tables.
+Lookup grids in `common/iq_tables.h` (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS` grids and sign tables) and GGUF/GGML quantization block definitions (`Q4_K`, `Q5_K`, `Q6_K`, `IQ*`, `MXFP4`) follow the upstream ggml / llama.cpp format and tables.
 
 ```text
 MIT License
@@ -66,7 +66,7 @@ SOFTWARE.
 
 ## Mesa RADV
 
-The GFX1150 PM4 compute preamble sequence and AMDGPU DRM compute packet programming in `qwen-35b-a3b/src/drm_rt.c` follow the public register and PM4 packet sequences established by Mesa RADV.
+The GFX1150 PM4 compute preamble sequence and AMDGPU DRM compute packet programming in `common/drm_rt.c` follow the public register and PM4 packet sequences established by Mesa RADV.
 
 ```text
 MIT License
