@@ -56,7 +56,7 @@ build/%.o: src/%.c | build
 build/bpe_tokenizer.o: $(COMMON)/bpe_tokenizer.c $(COMMON)/bpe_tokenizer.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/tokenizer.o: src/tokenizer.c src/tokenizer.h $(COMMON)/bpe_tokenizer.h $(COMMON)/unicode.h | build
+build/tokenizer.o: src/tokenizer.c src/tokenizer.h $(COMMON)/bpe_tokenizer.h $(COMMON)/unicode.h $(COMMON)/unicode_tables.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/%_rt.o: $(COMMON)/%_rt.c $(COMMON)/hsa_rt.h | build
