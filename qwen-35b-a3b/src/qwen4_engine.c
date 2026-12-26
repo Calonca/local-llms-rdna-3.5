@@ -11,6 +11,14 @@ int32_t qwen4_prefill_and_sample_first(qwen4_engine *e,
     double t0 = q4e_now_s();
     q4_lm_mode lm_mode = stats ? (q4_lm_mode)stats->lm_mode : Q4_LM_2STAGE_Q1F;
 
+    /* Defense-in-depth: refuse out-of-range positions instead of heap overflow.
+     * The server guard should have caught this, but never trust callers. */
+    if (start_pos >= n_tokens || n_tokens > e->max_ctx) {
+        fprintf(stderr, "[qwen4] FATAL: prefill range invalid (start_pos=%u n_tokens=%u max_ctx=%u)\n",
+                start_pos, n_tokens, e->max_ctx);
+        return -1;
+    }
+
     memcpy(e->hist_tokens + start_pos, seq_tokens + start_pos, (size_t)(n_tokens - start_pos) * sizeof(int32_t));
 
     /* Bridge blk.40 MTP KV slot (start_pos - 1) when reusing cached multi-turn prefix (skip if DFlash2) */
@@ -145,6 +153,11 @@ int qwen4_generate(qwen4_engine *e,
     if (n_draft > Q4_MAX_DRAFT) n_draft = Q4_MAX_DRAFT;
     if (n_draft < 0) n_draft = 0;
     if (!e->dflash && !e->layers[40].nextn_eh_proj) n_draft = 0;
+    /* Defense-in-depth: cur_len must be within the engine's allocated history */
+    if (cur_len >= e->max_ctx) {
+        fprintf(stderr, "[qwen4] FATAL: generate cur_len=%u >= max_ctx=%u\n", cur_len, e->max_ctx);
+        return 0;
+    }
 
     uint32_t gen_start = cur_len;
     int emitted = 0;

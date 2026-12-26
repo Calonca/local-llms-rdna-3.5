@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 
 /* 128 floats in Q8_0 = 4 blocks x 34 bytes = 136 bytes per row */
 #define PLE_ROW_BYTES 136u

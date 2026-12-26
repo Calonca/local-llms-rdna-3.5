@@ -754,6 +754,10 @@ uint32_t qwen4_get_kv_pages(const qwen4_engine *e) {
     return e ? e->n_kv_pages : 0u;
 }
 
+uint32_t qwen4_get_max_ctx(const qwen4_engine *e) {
+    return e ? e->max_ctx : 0u;
+}
+
 void qwen4_set_prefill_cb(qwen4_engine *e, q4_prefill_cb cb, void *ud) {
     if (!e) return;
     e->prefill_cb = cb;

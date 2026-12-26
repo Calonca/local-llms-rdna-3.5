@@ -100,6 +100,8 @@ uint32_t qwen4_prepare_prefix(qwen4_engine *eng, const int32_t *tokens, uint32_t
 const int32_t *qwen4_get_hist_tokens(const qwen4_engine *eng, uint32_t *out_len);
 /* Current number of allocated 2048-token KV pages (0 if legacy dense FP16 mode) */
 uint32_t qwen4_get_kv_pages(const qwen4_engine *eng);
+/* Engine's effective max context length (after internal clamping) */
+uint32_t qwen4_get_max_ctx(const qwen4_engine *eng);
 
 /* Optional prefill progress callback invoked periodically during prefill */
 typedef void (*q4_prefill_cb)(uint32_t done_tok, uint32_t total_tok, double elapsed_ms, void *ud);
