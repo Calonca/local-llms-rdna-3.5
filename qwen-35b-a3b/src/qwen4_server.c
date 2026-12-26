@@ -2036,52 +2036,17 @@ static void handle_chat_completions(server_state *st, int cfd, const sbuf *body)
             req_effort = effort;
         }
     }
-    /* Gentle thinking-only anti-loop presence penalty + assistant-only DRY anti-loop sampler.
-     * NEVER apply frequency_penalty or post-</think> presence_penalty by default — they corrupt
-     * repeated syntax tokens (')', ';', '}', '</parameter>') when writing code/HTML/tool calls
-     * Assistant-only DRY scans ONLY current generation + previous assistant turns (NEVER toolResult),
-     * so edit.oldText / file quoting stays 100% verbatim exact while breaking cross-turn <think>
-     * and identical <tool_call> loops */
-    bool auto_think_only_pen = false;
-    if (strcmp(effort, "off") != 0 && !has_pp && !has_fp) {
-        scfg.presence_penalty  = 0.8f;
-        scfg.frequency_penalty = 0.0f;
-        if (!jv_rln) scfg.repeat_last_n = 256;
-        auto_think_only_pen    = true;
-    }
-    /* Thinking-only assistant DRY anti-loop (min_len=6, window=32K):
-     * NEVER touches post-</think> code/tool_calls, while catching repeated >=6-token
-     * recap sentences both within a turn and across earlier assistant turns in the tool loop.
-     * Overridable via Q4_DRY_MULT / Q4_DRY_THINK_LEN. */
-    scfg.dry_multiplier = 1.2f;
-    scfg.dry_base       = 1.75f;
-    scfg.dry_think_len  = 6;
-    scfg.dry_out_len    = 0;
-    scfg.dry_window     = 32768;
-    const char *env_dry = getenv("Q4_DRY_MULT");
-    if (env_dry) scfg.dry_multiplier = (float)atof(env_dry);
-    const char *env_dtl = getenv("Q4_DRY_THINK_LEN");
-    if (env_dtl && atoi(env_dtl) > 0) scfg.dry_think_len = atoi(env_dtl);
 
     const q4_tokenizer *tok = qwen4_get_tokenizer(st->eng);
     tok_vec prompt_toks = {0};
     int rc_hits = 0;
     size_t prompt_base_len = 0;
-    q4_tok_span asst_spans[Q4_MAX_DRY_SPANS];
-    int n_asst_spans = 0;
-    bool dup_tool_loop = false;
     q4_image_span imgs[Q4_MAX_IMAGES];
     int n_imgs = 0;
     uint64_t next_seq = st->req_seq + 1ULL;
     build_qwen4_prompt_tokens(tok, st->vis, &st->vcache, next_seq, &req, effort, &st->rcache,
-                              &rc_hits, &prompt_base_len, asst_spans, &n_asst_spans,
-                              &dup_tool_loop, imgs, &n_imgs, &prompt_toks);
-    scfg.dry_asst_spans   = asst_spans;
-    scfg.dry_n_asst_spans = n_asst_spans;
-    if (dup_tool_loop && !env_dry) {
-        scfg.dry_multiplier = 2.0f;
-        scfg.dry_think_len  = 5;
-    }
+                              &rc_hits, &prompt_base_len, NULL, NULL,
+                              NULL, imgs, &n_imgs, &prompt_toks);
 
     const q4f_header *hdr = qwen4_get_header(st->eng);
     (void)hdr;
@@ -2214,7 +2179,6 @@ static void handle_chat_completions(server_state *st, int cfd, const sbuf *body)
             }
         }
         qwen4_set_think_budget(st->eng, think_budget, TOK_THINK_END);
-        qwen4_set_think_only_penalty(st->eng, auto_think_only_pen);
 
         int32_t stop_ids[2] = { TOK_IM_END, TOK_ENDOFTEXT };
         n_gen = qwen4_generate(
