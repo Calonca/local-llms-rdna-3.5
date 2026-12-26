@@ -2,10 +2,12 @@
 
 Standalone C and OpenCL compute executor for **Qwen4-35B-A3B** (hybrid Gated DeltaNet + Query-Sparse Attention MoE, with multimodal vision) targeting AMD RDNA 3.5 APUs (`gfx1150`, e.g., Radeon 890M / Ryzen AI Z2 Extreme, 24 GB unified LPDDR5X) on Linux.
 
+How it works, which formats it supports, and how to add one: [ENGINE.md](ENGINE.md).
+
 ## Highlights
 
 - **Bare-metal AMDGPU DRM PM4 compute runtime (`src/drm_rt.c`)** with HSA fallback (`src/hsa_rt.c`): allocates directly in the BIOS UMA VRAM carveout (reserving 512 MiB for the desktop compositor) plus GTT system RAM with 1:1 GPU VA mapping.
-- **Zero-spill `gfx1150` OpenCL kernels (`kernels/`)**: WMMA prefill (`B=1024`), fused Hyper-Connection mixers, FP16 GDN recurrence (`256`-thread WG, all 32 heads concurrent), GQA-8 paged flash attention + QSA sparse indexer, and native `IQ1_S`/`IQ1_M`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S`/`IQ4_XS`/`Q4_K`/`Q5_K`/`Q6_K` MoE kernels. Every kernel is checked to have `private_segment_fixed_size == 0` (`make verify-spills`).
+- **Zero-spill `gfx1150` OpenCL kernels (`kernels/`)**: WMMA prefill (`B=1024`), fused Hyper-Connection mixers, FP16 GDN recurrence (`256`-thread WG, all 32 heads concurrent), GQA-8 paged flash attention + QSA sparse indexer, and native `IQ1_S`/`IQ1_M`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S` MoE kernels, plus `IQ4_XS` with `Q4_K` in `--v5` files. Every kernel is checked to have `private_segment_fixed_size == 0` (`make verify-spills`).
 - **128K lazy paged KV cache**: 2,048-token quantized pages (`Q8_0` K/V + FP16 pooled indexer keys) with multi-session RAM swap and prefix-cache checkpoints.
 - **Lossless speculative decoding**: native Sagittarius-A DFlash2 parallel block drafter (`src/dflash2.c`, 2-branch tree verification) and 2-stage LM head screening (`Q1F` → top-512 exact `Q5_K`).
 - **Native multimodal vision (`src/qwen4_vision.c`)**: lazy-mmapped Qwen4 27-layer ViT + `qwen3vl_merger` running on CPU AVX-512 BF16 (`_mm512_dpbf16_ps`), with 3D IMROPE (`[11, 11, 10, 0]`) and zero idle RAM (`MADV_DONTNEED` after encode).
