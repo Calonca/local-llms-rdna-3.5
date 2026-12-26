@@ -351,9 +351,29 @@ void bpe_free(bpe_tokenizer *t) {
     free(t);
 }
 
+/* The token that is exactly this piece, or -1. No token is longer than the buffer. */
+static int32_t find_whole_piece(const bpe_tokenizer *t, const uint8_t *bytes, size_t len) {
+    char raw[512];
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t l = t->b2u_len[bytes[i]];
+        if (n + l > sizeof(raw)) return -1;
+        memcpy(raw + n, t->b2u_str[bytes[i]], l);
+        n += l;
+    }
+    return tok_ht_find(t, raw, n);
+}
+
 /* Exact BPE merge over a single pre-tokenized chunk */
 static int bpe_encode_chunk(const bpe_tokenizer *t, const uint8_t *bytes, size_t len, int32_t *out, int max_out) {
     if (len == 0) return 0;
+    if (t->opts.whole_pieces) {
+        int32_t id = find_whole_piece(t, bytes, len);
+        if (id >= 0) {
+            if (out && max_out > 0) out[0] = id;
+            return 1;
+        }
+    }
     /* Small fast stack buffer for typical words (<= 256 bytes) */
     int32_t stack_ids[256];
     int32_t *ids = (len <= 256) ? stack_ids : malloc(len * sizeof(int32_t));

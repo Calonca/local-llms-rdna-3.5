@@ -62,4 +62,16 @@ static inline int cp_is_mark(uint32_t cp) {
     return cp_in_table(k_marks, (int)(sizeof(k_marks) / sizeof(k_marks[0])), cp);
 }
 
+/* \p{Lu} and \p{Lt}: upper case, and title case such as ǅ */
+static inline int cp_is_upper(uint32_t cp) {
+    if (cp < 0x80u) return (cp >= 'A' && cp <= 'Z');
+    return cp_in_table(k_upper, (int)(sizeof(k_upper) / sizeof(k_upper[0])), cp);
+}
+
+/* \p{Ll} */
+static inline int cp_is_lower(uint32_t cp) {
+    if (cp < 0x80u) return (cp >= 'a' && cp <= 'z');
+    return cp_in_table(k_lower, (int)(sizeof(k_lower) / sizeof(k_lower[0])), cp);
+}
+
 #endif /* COMMON_UNICODE_H */

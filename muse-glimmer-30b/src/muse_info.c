@@ -1,7 +1,10 @@
-/* Prints what a Muse Glimmer GGUF contains: the model's shape and the weight types per part. */
+/* Prints what a Muse Glimmer GGUF contains: the model's shape and the weight types per part.
+ * With a text, prints the tokens of that text instead. */
 #include "muse_gguf.h"
+#include "muse_tok.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* "blk.12.ffn_gate.weight" -> "ffn_gate.weight"; other names stay as they are */
@@ -11,11 +14,29 @@ static const char *part_of(const char *name) {
     return dot ? dot + 1 : name;
 }
 
+static int print_tokens(const char *path, const char *text) {
+    muse_tokenizer *tok = muse_tok_load_gguf(path);
+    if (!tok) return 1;
+    int n = muse_tok_encode(tok, text, strlen(text), NULL, 0, true);
+    int32_t *ids = malloc(((size_t)n + 1) * sizeof(*ids));
+    if (!ids) return 1;
+    muse_tok_encode(tok, text, strlen(text), ids, n, true);
+    for (int i = 0; i < n; i++) {
+        char piece[512];
+        muse_tok_decode_id(tok, ids[i], piece, sizeof(piece));
+        printf("%6d [%s]\n", ids[i], piece);
+    }
+    free(ids);
+    muse_tok_free(tok);
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "Usage: %s <model.gguf>\n", argv[0]);
+    if (argc != 2 && argc != 3) {
+        fprintf(stderr, "Usage: %s <model.gguf> [text]\n", argv[0]);
         return 1;
     }
+    if (argc == 3) return print_tokens(argv[1], argv[2]);
     muse_gguf g;
     if (muse_gguf_open(&g, argv[1]) != 0) return 1;
 
