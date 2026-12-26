@@ -12,8 +12,10 @@ struct q4_tokenizer {
     int32_t        im_end_id;
 };
 
-/* First piece of the text, as in the official regex of Qwen2/3/4:
- * (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+ */
+static inline int is_word(uint32_t cp) { return cp_is_letter(cp) || cp_is_mark(cp); }
+
+/* First piece of the text, as in the official regex of Qwen3.5 and Qwen4:
+ * (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+ */
 static size_t split_qwen(const uint8_t *s, size_t len) {
     size_t i = 0;
     size_t l0 = 0;
@@ -33,50 +35,50 @@ static size_t split_qwen(const uint8_t *s, size_t len) {
         }
     }
 
-    /* Branch 2: [^\r\n\p{L}\p{N}]?\p{L}+ */
-    if (cp_is_letter(c0)) {
+    /* Branch 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ */
+    if (is_word(c0)) {
         i += l0;
         while (i < len) {
             size_t cl = 0;
             uint32_t cp = utf8_decode_one(s + i, len - i, &cl);
-            if (!cp_is_letter(cp)) break;
+            if (!is_word(cp)) break;
             i += cl;
         }
         return i;
     }
-    if (c0 != '\r' && c0 != '\n' && !cp_is_digit(c0) && i + l0 < len) {
+    if (c0 != '\r' && c0 != '\n' && !cp_is_number(c0) && i + l0 < len) {
         size_t l1 = 0;
         uint32_t c1 = utf8_decode_one(s + i + l0, len - (i + l0), &l1);
-        if (cp_is_letter(c1)) {
+        if (is_word(c1)) {
             i += l0 + l1;
             while (i < len) {
                 size_t cl = 0;
                 uint32_t cp = utf8_decode_one(s + i, len - i, &cl);
-                if (!cp_is_letter(cp)) break;
+                if (!is_word(cp)) break;
                 i += cl;
             }
             return i;
         }
     }
 
-    /* Branch 3: \p{N} (single digit) */
-    if (cp_is_digit(c0)) {
+    /* Branch 3: \p{N} (one at a time) */
+    if (cp_is_number(c0)) {
         return l0;
     }
 
-    /* Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n]* */
+    /* Branch 4:  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* */
     {
         size_t p = i;
         bool match4 = false;
         if (c0 == ' ' && i + 1 < len) {
             size_t l1 = 0;
             uint32_t c1 = utf8_decode_one(s + i + 1, len - (i + 1), &l1);
-            if (!cp_is_ws(c1) && !cp_is_letter(c1) && !cp_is_digit(c1)) {
+            if (!cp_is_ws(c1) && !is_word(c1) && !cp_is_number(c1)) {
                 p = i + 1 + l1;
                 match4 = true;
             }
         } else if (!cp_is_ws(c0)) {
-            /* Already know !cp_is_letter(c0) && !cp_is_digit(c0) */
+            /* Already know !is_word(c0) && !cp_is_number(c0) */
             p = i + l0;
             match4 = true;
         }
@@ -84,7 +86,7 @@ static size_t split_qwen(const uint8_t *s, size_t len) {
             while (p < len) {
                 size_t cl = 0;
                 uint32_t cp = utf8_decode_one(s + p, len - p, &cl);
-                if (cp_is_ws(cp) || cp_is_letter(cp) || cp_is_digit(cp)) break;
+                if (cp_is_ws(cp) || is_word(cp) || cp_is_number(cp)) break;
                 p += cl;
             }
             while (p < len && (s[p] == '\r' || s[p] == '\n')) p++;
