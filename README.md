@@ -2,7 +2,7 @@
 
 Standalone C and OpenCL compute executors tuned for AMD RDNA 3.5 integrated GPUs (`gfx1150`, e.g. Radeon 890M / Ryzen AI Z2 Extreme) on Linux, talking directly to the GPU through Linux AMDGPU DRM PM4 ioctls (with an HSA fallback).
 
-Each model family lives in its own top-level directory with its own Makefile, kernels, runtime, and documentation.
+Each model family lives in its own top-level directory with its own Makefile, kernels, engine, and documentation. `common/` holds what the models share: the GPU start-up (`drm_rt.c`, `hsa_rt.c`) and the tables of the IQ formats.
 
 ## Models
 

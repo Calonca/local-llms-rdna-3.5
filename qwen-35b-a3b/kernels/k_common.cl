@@ -18,7 +18,7 @@ typedef int32_t  int8_v  __attribute__((ext_vector_type(8)));
 typedef float    float2_t __attribute__((ext_vector_type(2)));
 typedef float    float4_t __attribute__((ext_vector_type(4)));
 
-#include "../src/iq_tables.h"
+#include "../../common/iq_tables.h"
 
 /* ---------------- Low-level RDNA 3.5 gfx1150 helpers ---------------- */
 

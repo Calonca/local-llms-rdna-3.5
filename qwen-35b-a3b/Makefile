@@ -1,5 +1,8 @@
+# Tables and GPU start-up shared by all models
+COMMON  := ../common
+
 CC      ?= gcc
-CFLAGS  ?= -O3 -march=native -fopenmp -Wall -Wextra -Wno-unused-function -Isrc
+CFLAGS  ?= -O3 -march=native -fopenmp -Wall -Wextra -Wno-unused-function -Isrc -I$(COMMON)
 LDFLAGS ?= -lm -ldl -lpthread
 
 GPU_ARCH  ?= gfx1150
@@ -21,15 +24,15 @@ build:
 
 kernels: build/qwen4_kernels.hsaco
 
-build/qwen4_kernels.hsaco: $(KERNEL_SRCS) src/iq_tables.h | build
-	$(CLANG_GPU) -x cl --target=amdgcn-amd-amdhsa -mcpu=$(GPU_ARCH) -nogpulib -O3 -Isrc -Ikernels -c kernels/qwen4_kernels.cl -o build/qwen4_kernels.o
+build/qwen4_kernels.hsaco: $(KERNEL_SRCS) $(COMMON)/iq_tables.h | build
+	$(CLANG_GPU) -x cl --target=amdgcn-amd-amdhsa -mcpu=$(GPU_ARCH) -nogpulib -O3 -Isrc -I$(COMMON) -Ikernels -c kernels/qwen4_kernels.cl -o build/qwen4_kernels.o
 	$(LLD_GPU) -shared build/qwen4_kernels.o -o build/qwen4_kernels.hsaco
 
 verify-spills: build/qwen4_kernels.hsaco
 	@spills=$$($(READELF) --notes build/qwen4_kernels.hsaco | awk '/\.name:/{n=$$2} /\.private_segment_fixed_size:/{if ($$2+0 != 0) { printf "%s prv=%s\n", n, $$2; bad++ }} END{exit (bad>0)}'); \
 	if [ $$? -ne 0 ]; then echo "ERROR: register spills detected:"; echo "$$spills"; exit 1; else echo "OK: all kernels have private_segment_fixed_size == 0 (prv=0B)"; fi
 
-build/q4pack: src/q4pack.c src/q4f_format.h src/iq_tables.h | build
+build/q4pack: src/q4pack.c src/q4f_format.h $(COMMON)/iq_tables.h | build
 	$(CC) $(CFLAGS) src/q4pack.c -o build/q4pack -lm
 
 build/qwen4_engine%.o: src/qwen4_engine%.c src/qwen4_engine.h src/qwen4_engine_internal.h src/q4f_format.h src/dflash2.h | build
@@ -44,10 +47,13 @@ build/qwen4_vision.o: src/qwen4_vision.c src/qwen4_vision.h src/stb_image.h | bu
 build/test_engine.o: src/test_engine.c src/qwen4_engine.h src/q4f_format.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/bench_kernels.o: src/bench_kernels.c src/hsa_rt.h src/q4f_format.h | build
+build/bench_kernels.o: src/bench_kernels.c $(COMMON)/hsa_rt.h src/q4f_format.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/%.o: src/%.c | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/%_rt.o: $(COMMON)/%_rt.c $(COMMON)/hsa_rt.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/qwen4-server: build/qwen4_server.o build/qwen4_vision.o $(ENGINE_OBJS) | build
