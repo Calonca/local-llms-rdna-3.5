@@ -11,7 +11,7 @@ LLD_GPU   ?= $(shell command -v ld.lld >/dev/null 2>&1 && echo ld.lld || echo "z
 READELF   ?= llvm-readelf
 
 KERNEL_SRCS := $(wildcard kernels/*.cl)
-ENGINE_OBJS := build/hsa_rt.o build/drm_rt.o build/tokenizer.o build/ple_cache.o build/dflash2.o \
+ENGINE_OBJS := build/hsa_rt.o build/drm_rt.o build/bpe_tokenizer.o build/tokenizer.o build/ple_cache.o build/dflash2.o \
                build/qwen4_engine.o build/qwen4_engine_cpu.o build/qwen4_engine_load.o \
                build/qwen4_engine_state.o build/qwen4_engine_forward.o build/qwen4_engine_sample.o
 
@@ -51,6 +51,12 @@ build/bench_kernels.o: src/bench_kernels.c $(COMMON)/hsa_rt.h src/q4f_format.h |
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/%.o: src/%.c | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/bpe_tokenizer.o: $(COMMON)/bpe_tokenizer.c $(COMMON)/bpe_tokenizer.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/tokenizer.o: src/tokenizer.c src/tokenizer.h $(COMMON)/bpe_tokenizer.h $(COMMON)/unicode.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/%_rt.o: $(COMMON)/%_rt.c $(COMMON)/hsa_rt.h | build
