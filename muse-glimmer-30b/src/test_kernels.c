@@ -510,6 +510,8 @@ static void test_ffn_wide(int f, const uint8_t *W, uint32_t N, uint32_t K, const
  * are not full. */
 static void test_many(int f, const uint8_t *W, uint32_t N, uint32_t K, int wide) {
     static const struct { const char *kernel; uint32_t tokens, rows; int wide; } sizes[] = {
+        { "dense_check_b8_%s", 2, 128, 0 }, { "dense_check_b8_%s", 8, 128, 0 },
+        { "dense_check_b16_%s", 9, 64, 0 }, { "dense_check_b16_%s", 16, 64, 0 },
         { "dense_gemv_b8_%s", 2, 8, 0 }, { "dense_gemv_b8_%s", 6, 8, 0 }, { "dense_wmma_v8_%s", 7, 32, 0 },
         { "dense_wmma_v16_%s", 9, 32, 0 }, { "dense_wmma_v16_%s", 16, 32, 0 },
         { "dense_wmma128_%s", 17, 64, 0 }, { "dense_wmma128_%s", 96, 64, 0 },
@@ -533,7 +535,8 @@ static void test_many(int f, const uint8_t *W, uint32_t N, uint32_t K, int wide)
         free(w);
     }
     for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
-        if (sizes[s].wide != wide || (sizes[s].tokens <= 16 && formats[f].type != MUSE_T_Q4_K)) continue;
+        int check = strstr(sizes[s].kernel, "check") != NULL; /* not for Q4_K, which has its own kernels */
+        if (sizes[s].wide != wide || (sizes[s].tokens <= 16 && check == (formats[f].type == MUSE_T_Q4_K))) continue;
         uint32_t tokens = sizes[s].tokens, groups = (N + sizes[s].rows - 1) / sizes[s].rows;
         char name[64], label[80];
         snprintf(name, sizeof(name), sizes[s].kernel, formats[f].name);

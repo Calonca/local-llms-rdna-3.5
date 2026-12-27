@@ -13,4 +13,5 @@
 #include "attention.cl"
 #include "attention_few.cl"
 #include "attention_wmma.cl"
+#include "check.cl"
 #include "lm_head.cl"
