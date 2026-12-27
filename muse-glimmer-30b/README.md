@@ -2,7 +2,7 @@
 
 An engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. `build/muse_run` answers one prompt, and `build/muse_server` is a server for chat programs. Faster writing with a draft model is not here yet.
 
-The model file is `Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf` (10.7 GB) from [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF). On a Radeon 890M, it writes a token in about 110 to 135 ms, which is 7 to 9 tokens per second, and reads a long prompt at about 160 tokens per second.
+The model file is `Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf` (10.7 GB) from [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF). On a Radeon 890M, it writes a token in about 115 to 125 ms after a prompt of 1000 tokens, and in 130 to 150 ms after one of 20000. That is 7 to 9 tokens per second. It reads prompts at about 120 to 155 tokens per second.
 
 A smaller file also works: `Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf` (8.9 GB) from [`oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF`](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF), under the Apache License 2.0. Its page compares the answers of both files. The examples here use the larger file.
 
