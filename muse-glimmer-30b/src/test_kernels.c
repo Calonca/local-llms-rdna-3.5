@@ -217,18 +217,26 @@ static void test_keys_values(int swa) {
     free(want);
 }
 
-/* skips: the kernel for the feed-forward part uses gate_thresh */
-static const struct { uint32_t type; const char *name; int skips; } formats[] = {
-    { MUSE_T_IQ2_XXS, "iq2xxs", 1 }, { MUSE_T_IQ2_S, "iq2s", 1 }, { MUSE_T_IQ3_XXS, "iq3xxs", 1 },
-    { MUSE_T_IQ3_S, "iq3s", 1 }, { MUSE_T_Q4_K, "q4k", 0 }, { MUSE_T_Q3_K, "q3k", 0 } };
+/* ffn: 1 if there is also a kernel for the feed-forward part, 2 if that one uses gate_thresh */
+static const struct { uint32_t type; const char *name; int ffn; } formats[] = {
+    { MUSE_T_IQ2_XXS, "iq2xxs", 2 }, { MUSE_T_IQ2_S, "iq2s", 2 }, { MUSE_T_IQ3_XXS, "iq3xxs", 2 },
+    { MUSE_T_IQ3_S, "iq3s", 2 }, { MUSE_T_Q4_K, "q4k", 1 }, { MUSE_T_Q3_K, "q3k", 1 },
+    { MUSE_T_IQ2_XS, "iq2xs", 0 }, { MUSE_T_Q2_K, "q2k", 0 }, { MUSE_T_Q2_0, "q20", 0 }, { MUSE_T_IQ1_S, "iq1s", 0 },
+    { MUSE_T_IQ1_M, "iq1m", 0 }, { MUSE_T_IQ4_XS, "iq4xs", 0 }, { MUSE_T_Q8_0, "q80", 0 } };
 
 /* Any bits are valid weights, except in the 16-bit float scales: make those 2^-7 to 2^-5, + or - */
 static void random_matrix(uint32_t type, uint8_t *w, size_t bytes) {
     for (size_t i = 0; i < bytes; i++) w[i] = (uint8_t)(int)(rnd() * 128);
     size_t block = muse_ggml_block_bytes(type);
     for (uint8_t *b = w; b < w + bytes; b += block) {
-        uint16_t *h = (uint16_t *)(type == MUSE_T_Q3_K ? b + 108 : b);
-        for (int i = 0; i < (type == MUSE_T_Q4_K ? 2 : 1); i++) h[i] = (uint16_t)((h[i] & 0x87FF) + 0x2000);
+        if (type == MUSE_T_IQ1_M) { /* the scale is split over the top 4 bits of four numbers, lowest first */
+            uint16_t *h = (uint16_t *)(b + 48);
+            h[2] = (uint16_t)(h[2] & 0x7FFF);
+            h[3] = (uint16_t)((h[3] & 0x8FFF) | 0x2000);
+            continue;
+        }
+        uint16_t *h = (uint16_t *)(type == MUSE_T_Q3_K ? b + 108 : type == MUSE_T_Q2_K ? b + 80 : b);
+        for (int i = 0; i < (type == MUSE_T_Q4_K || type == MUSE_T_Q2_K ? 2 : 1); i++) h[i] = (uint16_t)((h[i] & 0x87FF) + 0x2000);
     }
 }
 
@@ -282,7 +290,7 @@ static void test_matrix(int f, muse_gguf *model) {
     /* the first half of the rows as gate, the second half as up. The last group is not full. */
     uint32_t half = N / 2, groups = (half + 63) / 64;
     double *mid = calloc(groups * 64, sizeof(double));
-    for (int skip = 0; skip <= formats[f].skips; skip++) {
+    for (int skip = 0; skip < formats[f].ffn; skip++) {
         float thresh = skip ? 0.1f : 0;
         for (uint32_t i = 0; i < half; i++) {
             double gate = want[i] / (1 + exp(-want[i]));
