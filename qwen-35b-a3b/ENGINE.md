@@ -36,7 +36,7 @@ A step runs one or more tokens through 40 layers. The code is in `src/qwen4_engi
 
 **Several tokens per step.** The dense weights cost the same for 1 token or 8. A small extra model, DFlash2, guesses the next 7 tokens, and one step checks them all. A step takes about 35 to 46 ms, so tokens per second depends on how many guesses are right.
 
-**8-bit integers instead of floats.** Inputs are quantized to 8-bit integers, in groups of 64 with one scale per group (`act_q8_64` in `k_common.cl`). The kernels then use the GPU's 8-bit dot product, which multiplies four pairs of numbers at once.
+**8-bit integers instead of floats.** Inputs are quantized to 8-bit integers, in groups of 64 with one scale per group (`act_q8_64` in `../common/kernel_common.cl`). The kernels then use the GPU's 8-bit dot product, which multiplies four pairs of numbers at once.
 
 **Matrix units for long prompts.** With many tokens at once, the engine switches to kernels that use the GPU's matrix instructions (WMMA). Their names end in `_wmma`. Expert kernels switch at 64 tokens, most dense kernels at 16. Prompts are read in blocks of up to 1,024 tokens.
 
