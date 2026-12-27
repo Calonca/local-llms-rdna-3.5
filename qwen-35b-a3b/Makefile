@@ -1,4 +1,4 @@
-# Tables and GPU start-up shared by all models
+# Tables, GPU start-up and server code shared by all models
 COMMON  := ../common
 
 CC      ?= gcc
@@ -15,7 +15,7 @@ ENGINE_OBJS := build/hsa_rt.o build/drm_rt.o build/bpe_tokenizer.o build/tokeniz
                build/qwen4_engine.o build/qwen4_engine_cpu.o build/qwen4_engine_load.o \
                build/qwen4_engine_state.o build/qwen4_engine_forward.o build/qwen4_engine_sample.o
 
-.PHONY: all clean kernels verify-spills
+.PHONY: all clean kernels verify-spills test-http
 
 all: build/qwen4_kernels.hsaco verify-spills build/q4pack build/qwen4-server build/test_engine
 
@@ -38,7 +38,7 @@ build/q4pack: src/q4pack.c src/q4f_format.h $(COMMON)/iq_tables.h | build
 build/qwen4_engine%.o: src/qwen4_engine%.c src/qwen4_engine.h src/qwen4_engine_internal.h src/q4f_format.h src/dflash2.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/qwen4_server.o: src/qwen4_server.c src/qwen4_engine.h src/qwen4_vision.h src/q4f_format.h | build
+build/qwen4_server.o: src/qwen4_server.c src/qwen4_engine.h src/qwen4_vision.h src/q4f_format.h $(COMMON)/http.h $(COMMON)/json.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/qwen4_vision.o: src/qwen4_vision.c src/qwen4_vision.h src/stb_image.h | build
@@ -59,11 +59,14 @@ build/bpe_tokenizer.o: $(COMMON)/bpe_tokenizer.c $(COMMON)/bpe_tokenizer.h | bui
 build/tokenizer.o: src/tokenizer.c src/tokenizer.h $(COMMON)/bpe_tokenizer.h $(COMMON)/unicode.h $(COMMON)/unicode_tables.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
+build/http.o build/json.o: build/%.o: $(COMMON)/%.c $(COMMON)/http.h $(COMMON)/json.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
 build/%_rt.o: $(COMMON)/%_rt.c $(COMMON)/hsa_rt.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/qwen4-server: build/qwen4_server.o build/qwen4_vision.o $(ENGINE_OBJS) | build
-	$(CC) $(CFLAGS) build/qwen4_server.o build/qwen4_vision.o $(ENGINE_OBJS) -o build/qwen4-server $(LDFLAGS)
+build/qwen4-server: build/qwen4_server.o build/qwen4_vision.o build/http.o build/json.o $(ENGINE_OBJS) | build
+	$(CC) $(CFLAGS) build/qwen4_server.o build/qwen4_vision.o build/http.o build/json.o $(ENGINE_OBJS) -o build/qwen4-server $(LDFLAGS)
 
 build/test_engine: build/test_engine.o $(ENGINE_OBJS) | build
 	$(CC) $(CFLAGS) build/test_engine.o $(ENGINE_OBJS) -o build/test_engine $(LDFLAGS)
@@ -71,5 +74,10 @@ build/test_engine: build/test_engine.o $(ENGINE_OBJS) | build
 build/bench_kernels: build/bench_kernels.o build/hsa_rt.o build/drm_rt.o | build
 	$(CC) $(CFLAGS) build/bench_kernels.o build/hsa_rt.o build/drm_rt.o -o build/bench_kernels $(LDFLAGS)
 
+# Broken and oversized requests, with a check of every memory access
+test-http: $(COMMON)/test_http.c $(COMMON)/http.c $(COMMON)/json.c $(COMMON)/http.h $(COMMON)/json.h | build
+	$(CLANG_GPU) -g -O1 -fsanitize=address -Wall -Wextra -I$(COMMON) $(filter %.c,$^) -o build/test_http -lpthread
+	build/test_http
+
 clean:
-	rm -rf build/*.o build/q4pack build/qwen4-server build/test_engine build/bench_kernels build/qwen4_kernels.hsaco
+	rm -rf build/*.o build/q4pack build/qwen4-server build/test_engine build/test_http build/bench_kernels build/qwen4_kernels.hsaco
