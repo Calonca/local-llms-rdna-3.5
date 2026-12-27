@@ -1,19 +1,13 @@
 /* Native IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, and IQ3_S MoE decoders and scalar/LDS kernels. */
 
+#include "../../common/iq_decode.cl"
+
 /* ============================================================================
  * 9. Native v_dot4_i32_iu8 IQ1/IQ2/IQ3 MoE kernels
  *    Exact IQ lattice values (no re-quantization),
  *    specialized per quant type (low VGPRs -> high occupancy),
  *    dotting directly against L1/L2-cached act_q8_64 with v_dot4_i32_iu8
  * ============================================================================ */
-
-/* LUT-free: Convert 4 unsigned non-zero IQ grid bytes [1..62] + 4-bit sign mask -> 4 packed signed int8
- * Because NO IQ grid table contains a zero byte, (g4 ^ m) + ones NEVER overflows/carries */
-static inline uint32_t apply_sgn4_s8(uint32_t g4, uint32_t sgn4) {
-    uint32_t ones = spread4_to_b01(sgn4);
-    uint32_t m = ones * 0xFFu;
-    return (g4 ^ m) + ones;
-}
 
 /* Dot 4 unsigned grid bytes (with 4-bit sign mask) against 4 signed int8 activations in ONE sdot4_ss */
 static inline int32_t dot4_grid_sgn(uint32_t g4, uint32_t sgn4, uint32_t x4, int32_t acc) {
@@ -166,9 +160,6 @@ static inline float iq_block_d_iq1m(__global const uint8_t *blk) {
     uint16_t u  = (s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u);
     return f16_to_f32(u);
 }
-static inline float iq_block_d_std(__global const uint8_t *blk) {
-    return f16_to_f32(rd_u16(blk));
-}
 
 static inline int32_t dot_s8_8_loc(const uint32_t w[8], uint4_t xa, uint4_t xb) {
     int32_t acc = 0;
@@ -177,20 +168,6 @@ static inline int32_t dot_s8_8_loc(const uint32_t w[8], uint4_t xa, uint4_t xb) 
     acc = sdot4_ss(w[4], xb.x, acc); acc = sdot4_ss(w[5], xb.y, acc);
     acc = sdot4_ss(w[6], xb.z, acc); acc = sdot4_ss(w[7], xb.w, acc);
     return acc;
-}
-
-static inline float dot_s8_8_2sc(const uint32_t w[8], float db0, float db1, uint4_t xa, uint4_t xb) {
-    int32_t a0 = 0, a1 = 0;
-    a0 = sdot4_ss(w[0], xa.x, a0); a0 = sdot4_ss(w[1], xa.y, a0);
-    a0 = sdot4_ss(w[2], xa.z, a0); a0 = sdot4_ss(w[3], xa.w, a0);
-    a1 = sdot4_ss(w[4], xb.x, a1); a1 = sdot4_ss(w[5], xb.y, a1);
-    a1 = sdot4_ss(w[6], xb.z, a1); a1 = sdot4_ss(w[7], xb.w, a1);
-    return db0 * (float)a0 + db1 * (float)a1;
-}
-
-/* 1-cycle zero-memory parity sign mask (exact bit-for-bit match to ksigns_iq2xs[0..127]) */
-static inline uint8_t fast_ksign_iq2xs(uint32_t idx) {
-    return (uint8_t)(idx | ((__builtin_popcount(idx) & 1u) << 7));
 }
 
 /* 32-weight sub-block decoders using LDS-resident IQ LUTs + 1-cycle popcnt signs (avoids VMEM LUT thrashing) */
@@ -208,59 +185,6 @@ static inline void decode_iq2xs_32_lds(__global const uint8_t *blk, uint32_t ib3
         uint8_t sgn = fast_ksign_iq2xs(q >> 9);
         w8[2 * l + 0] = apply_sgn4_s8((uint32_t)g,         sgn & 15u);
         w8[2 * l + 1] = apply_sgn4_s8((uint32_t)(g >> 32), sgn >> 4);
-    }
-}
-
-static inline void decode_iq2s_32_lds(__global const uint8_t *blk, uint32_t ib32, float d_super,
-                                      __local const uint64_t *l_grid, uint32_t w8[8], float *db0_out, float *db1_out)
-{
-    __global const uint8_t *qs    = blk + 2u + ib32 * 4u;
-    __global const uint8_t *signs = blk + 34u + ib32 * 4u;
-    uint8_t qh = blk[66u + ib32];
-    uint8_t sc = blk[74u + ib32];
-    *db0_out = d_super * (0.5f + (float)(sc & 0xFu)) * 0.25f;
-    *db1_out = d_super * (0.5f + (float)(sc >> 4))   * 0.25f;
-    #pragma unroll
-    for (int l = 0; l < 4; l++) {
-        uint32_t gidx = (uint32_t)qs[l] | (((uint32_t)qh << (8 - 2 * l)) & 0x300u);
-        uint64_t g    = l_grid[gidx];
-        uint8_t sgn   = signs[l];
-        w8[2 * l + 0] = apply_sgn4_s8((uint32_t)g,         sgn & 15u);
-        w8[2 * l + 1] = apply_sgn4_s8((uint32_t)(g >> 32), sgn >> 4);
-    }
-}
-
-static inline void decode_iq3xxs_32_lds(__global const uint8_t *blk, uint32_t ib32, float d_super,
-                                        __local const uint32_t *l_grid, uint32_t w8[8], float *db_out)
-{
-    __global const uint8_t *qs = blk + 2u + ib32 * 8u;
-    uint32_t aux = rd_u32(blk + 66u + ib32 * 4u);
-    *db_out = d_super * (0.5f + (float)(aux >> 28)) * 0.5f;
-    #pragma unroll
-    for (int l = 0; l < 4; l++) {
-        uint8_t  sgn = fast_ksign_iq2xs((aux >> (7 * l)) & 127u);
-        uint32_t g1  = l_grid[qs[2 * l + 0]];
-        uint32_t g2  = l_grid[qs[2 * l + 1]];
-        w8[2 * l + 0] = apply_sgn4_s8(g1, sgn & 15u);
-        w8[2 * l + 1] = apply_sgn4_s8(g2, sgn >> 4);
-    }
-}
-
-static inline void decode_iq3s_32_lds(__global const uint8_t *blk, uint32_t ib32, float d_super,
-                                      __local const uint32_t *l_grid, uint32_t w8[8], float *db_out)
-{
-    __global const uint8_t *qs    = blk + 2u + ib32 * 8u;
-    uint8_t qh                    = blk[66u + ib32];
-    __global const uint8_t *signs = blk + 74u + ib32 * 4u;
-    uint8_t sc                    = blk[106u + (ib32 >> 1)];
-    *db_out = d_super * (float)(1 + 2 * ((ib32 & 1u) ? (sc >> 4) : (sc & 0xFu)));
-    #pragma unroll
-    for (int l = 0; l < 4; l++) {
-        uint32_t g1  = l_grid[(uint32_t)qs[2 * l + 0] | (((uint32_t)qh << (8 - 2 * l)) & 256u)];
-        uint32_t g2  = l_grid[(uint32_t)qs[2 * l + 1] | (((uint32_t)qh << (7 - 2 * l)) & 256u)];
-        uint8_t  sgn = signs[l];
-        w8[2 * l + 0] = apply_sgn4_s8(g1, sgn & 15u);
-        w8[2 * l + 1] = apply_sgn4_s8(g2, sgn >> 4);
     }
 }
 
@@ -673,15 +597,6 @@ DEFINE_MOE_IQ_FUSED_1SC(iq3xxs, 98,  decode_iq3xxs_32_lds, uint32_t, iq3xxs_grid
 DEFINE_MOE_IQ_FUSED_1SC(iq3s,   110, decode_iq3s_32_lds,   uint32_t, iq3s_grid,   512)
 
 /* LOW-VGPR STREAMING IQ1_S (<= 56 VGPRs, hoisted x-sums) */
-static inline int32_t sum_q8_32(uint4_t x0, uint4_t x1) {
-    int32_t s = 0;
-    s = sdot4_us(0x01010101u, x0.x, s); s = sdot4_us(0x01010101u, x0.y, s);
-    s = sdot4_us(0x01010101u, x0.z, s); s = sdot4_us(0x01010101u, x0.w, s);
-    s = sdot4_us(0x01010101u, x1.x, s); s = sdot4_us(0x01010101u, x1.y, s);
-    s = sdot4_us(0x01010101u, x1.z, s); s = sdot4_us(0x01010101u, x1.w, s);
-    return s;
-}
-
 static inline float dot_iq1s_64_stream(__global const uint8_t *blk, uint32_t ib0, float d_super,
                                        uint4_t x0, uint4_t x1, uint4_t x2, uint4_t x3,
                                        float s0f, float s1f, float xs)
@@ -732,15 +647,6 @@ static inline void decode_iq1s_32(__global const uint8_t *blk, uint32_t ib32, fl
         w8[2*l + 0] = (uint32_t)g;
         w8[2*l + 1] = (uint32_t)(g >> 32);
     }
-}
-
-static inline int32_t dot_s8_8(const uint32_t w8[8], uint4_t xa, uint4_t xb) {
-    int32_t a = 0;
-    a = sdot4_ss(w8[0], xa.x, a); a = sdot4_ss(w8[1], xa.y, a);
-    a = sdot4_ss(w8[2], xa.z, a); a = sdot4_ss(w8[3], xa.w, a);
-    a = sdot4_ss(w8[4], xb.x, a); a = sdot4_ss(w8[5], xb.y, a);
-    a = sdot4_ss(w8[6], xb.z, a); a = sdot4_ss(w8[7], xb.w, a);
-    return a;
 }
 
 /* 64-row/WG FUSED LOW-VGPR IQ1_S MoE Gate+Up+SiLU -> DIRECT act_q8_64 */
@@ -1203,27 +1109,6 @@ __kernel void moe_dn_iq1m(
         }
         if (c0 + 8u < cnt) wg_barrier();
     }
-}
-
-/* 2-half batched IQ2_XXS with LDS-cached 2KB iq2xxs_grid + 1-cycle popcnt signs */
-static inline void decode_iq2xxs_32_lds(__global const uint8_t *blk, uint32_t ib32, float d_super,
-                                        __local const uint64_t *l_grid, uint32_t w8[8], float *db_out)
-{
-    __global const uint8_t *p = blk + 2u + ib32 * 8u;
-    uint32_t a0 = rd_u32(p), a1 = rd_u32(p + 4u);
-    *db_out = d_super * (0.5f + (float)(a1 >> 28)) * 0.25f;
-    uint64_t g0 = l_grid[(a0      ) & 0xFFu];
-    uint64_t g1 = l_grid[(a0 >>  8) & 0xFFu];
-    uint64_t g2 = l_grid[(a0 >> 16) & 0xFFu];
-    uint64_t g3 = l_grid[(a0 >> 24) & 0xFFu];
-    uint8_t  s0 = fast_ksign_iq2xs((a1      ) & 127u);
-    uint8_t  s1 = fast_ksign_iq2xs((a1 >>  7) & 127u);
-    uint8_t  s2 = fast_ksign_iq2xs((a1 >> 14) & 127u);
-    uint8_t  s3 = fast_ksign_iq2xs((a1 >> 21) & 127u);
-    w8[0] = apply_sgn4_s8((uint32_t)g0, s0 & 15u); w8[1] = apply_sgn4_s8((uint32_t)(g0 >> 32), s0 >> 4);
-    w8[2] = apply_sgn4_s8((uint32_t)g1, s1 & 15u); w8[3] = apply_sgn4_s8((uint32_t)(g1 >> 32), s1 >> 4);
-    w8[4] = apply_sgn4_s8((uint32_t)g2, s2 & 15u); w8[5] = apply_sgn4_s8((uint32_t)(g2 >> 32), s2 >> 4);
-    w8[6] = apply_sgn4_s8((uint32_t)g3, s3 & 15u); w8[7] = apply_sgn4_s8((uint32_t)(g3 >> 32), s3 >> 4);
 }
 
 static inline void decode_iq2xxs_32(__global const uint8_t *blk, uint32_t ib32, float d_super,

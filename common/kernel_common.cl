@@ -52,6 +52,14 @@ static inline float fast_fabsf(float x) {
     return x < 0.0f ? -x : x;
 }
 
+static inline int32_t sdot4_ss(uint32_t a, uint32_t b, int32_t c) {
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+}
+
+static inline int32_t sdot4_us(uint32_t a_u8, uint32_t b_s8, int32_t c) {
+    return __builtin_amdgcn_sudot4(false, a_u8, true, b_s8, c, false);
+}
+
 #define DPP_F32(v, ctrl) ({ \
     union { float f; int i; } _u; _u.f = (v); \
     _u.i = __builtin_amdgcn_update_dpp(_u.i, _u.i, (ctrl), 0xf, 0xf, true); \
@@ -81,6 +89,21 @@ static inline float wave32_max(float v) {
     t = DPP_F32(v, 0x140);  if (t > v) v = t;
     t = permlanex16_f32(v); if (t > v) v = t;
     return v;
+}
+
+/* 4 bits -> 4 bytes, each 0x01 or 0x00
+ * Bit ranges [0..3], [7..10], [14..17], [21..24] never overlap for any 4-bit value 0..15 */
+static inline uint32_t spread4_to_b01(uint32_t bits4) {
+    return ((bits4 & 15u) * 0x00204081u) & 0x01010101u;
+}
+
+/* All IQ block sizes (50,56,66,74,82,98,110) and Q5_K (176) are even -> 2-byte aligned */
+static inline uint16_t rd_u16(__global const uint8_t *p) {
+    return *(const __global uint16_t *)p;
+}
+static inline uint32_t rd_u32(__global const uint8_t *p) {
+    const __global uint16_t *q = (const __global uint16_t *)p;
+    return (uint32_t)q[0] | ((uint32_t)q[1] << 16);
 }
 
 /* 64-float quantized activation group (72 bytes, 8-byte aligned) */

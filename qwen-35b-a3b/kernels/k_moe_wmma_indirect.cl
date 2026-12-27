@@ -32,33 +32,6 @@ static inline void decode_iq4xs_sub32(const __global uint32_t *blk, uint32_t ib,
     w[6] = decode_iq4nl_u32((q2 >> 4) & M4);  w[7] = decode_iq4nl_u32((q3 >> 4) & M4);
 }
 
-static inline void decode_q4k_dm(uint32_t hdr0, uint32_t s0, uint32_t s1, uint32_t s2, uint32_t gi,
-                                 float *d1, float *m1, float *d2, float *m2)
-{
-    float d  = f16_to_f32((uint16_t)(hdr0 & 0xFFFFu));
-    float dm = f16_to_f32((uint16_t)(hdr0 >> 16));
-    uint32_t sc0, mm0, sc1, mm1;
-    if (gi == 0u) {
-        sc0 = s0 & 63u;         mm0 = s1 & 63u;
-        sc1 = (s0 >> 8) & 63u;  mm1 = (s1 >> 8) & 63u;
-    } else if (gi == 1u) {
-        sc0 = (s0 >> 16) & 63u; mm0 = (s1 >> 16) & 63u;
-        sc1 = (s0 >> 24) & 63u; mm1 = (s1 >> 24) & 63u;
-    } else if (gi == 2u) {
-        sc0 = (s2 & 0xFu)        | (((s0 >>  6) & 3u) << 4);
-        mm0 = ((s2 >>  4) & 0xFu)| (((s1 >>  6) & 3u) << 4);
-        sc1 = ((s2 >>  8) & 0xFu)| (((s0 >> 14) & 3u) << 4);
-        mm1 = ((s2 >> 12) & 0xFu)| (((s1 >> 14) & 3u) << 4);
-    } else {
-        sc0 = ((s2 >> 16) & 0xFu)| (((s0 >> 22) & 3u) << 4);
-        mm0 = ((s2 >> 20) & 0xFu)| (((s1 >> 22) & 3u) << 4);
-        sc1 = ((s2 >> 24) & 0xFu)| (((s0 >> 30) & 3u) << 4);
-        mm1 = ((s2 >> 28) & 0xFu)| (((s1 >> 30) & 3u) << 4);
-    }
-    *d1 = d * (float)sc0; *m1 = dm * (float)mm0;
-    *d2 = d * (float)sc1; *m2 = dm * (float)mm1;
-}
-
 /* Indirect-Pointer Scalar IQ4_XS MoE Gate+Up+SiLU -> DIRECT act_q8_64 (Decode & cnt <= max_cnt)
  *   Grid: (8 * 256, max_u, 1), WG: (256, 1, 1) -> 64 rows/WG */
 __kernel void moe_gu_iq4xs_indirect(
