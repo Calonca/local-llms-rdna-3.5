@@ -24,14 +24,6 @@ static inline float fast_softplus(float x) {
     return (x > 20.0f) ? x : fast_logf(1.0f + fast_expf(x));
 }
 
-static inline int32_t sdot4_ss(uint32_t a, uint32_t b, int32_t c) {
-    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-}
-
-static inline int32_t sdot4_us(uint32_t a_u8, uint32_t b_s8, int32_t c) {
-    return __builtin_amdgcn_sudot4(false, a_u8, true, b_s8, c, false);
-}
-
 static inline float wave_sub_sum(float v, uint32_t width) {
     if (width >= 2u)  v += DPP_F32(v, 0x0b1);
     if (width >= 4u)  v += DPP_F32(v, 0x04e);
@@ -90,22 +82,8 @@ typedef struct {
     uint32_t qs[16];
 } blk_q2lm;
 
-/* LUT-free bit-spread helper: expands 4 bits (b0..b3) into bytes 0..3 as 0x01 or 0x00
- * Bit ranges [0..3], [7..10], [14..17], [21..24] never overlap for any 4-bit value 0..15 */
-static inline uint32_t spread4_to_b01(uint32_t bits4) {
-    return ((bits4 & 15u) * 0x00204081u) & 0x01010101u;
-}
 static inline uint32_t spread4_to_b04(uint32_t bits4) {
     return ((bits4 & 15u) * 0x00810204u) & 0x04040404u;
-}
-
-/* All IQ block sizes (50,56,66,74,82,98,110) and Q5_K (176) are even -> 2-byte aligned */
-static inline uint16_t rd_u16(__global const uint8_t *p) {
-    return *(const __global uint16_t *)p;
-}
-static inline uint32_t rd_u32(__global const uint8_t *p) {
-    const __global uint16_t *q = (const __global uint16_t *)p;
-    return (uint32_t)q[0] | ((uint32_t)q[1] << 16);
 }
 
 static inline void quant_r2_to_act_q8(float v0, float v1, __global act_q8_64 *dst, uint32_t lane) {

@@ -30,7 +30,7 @@ With a text after the file name, it prints the tokens of that text:
 build/muse_info Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf "<|start|>user<|message|>Hello"
 ```
 
-`make test` runs the kernels on the graphics card with made-up inputs, and compares the results with the same calculation on the CPU. It needs a `gfx1150` card and no model file.
+`make test` runs the kernels on the graphics card with made-up inputs and matrices, and compares the results with the same calculation on the CPU. It needs a `gfx1150` card and no model file. `build/test_kernels --model file.gguf` takes the matrices from a model file instead. It reads one matrix per format, never the whole model.
 
 Unlike the Qwen engine, this one reads the GGUF directly, without a packing step.
 
@@ -40,10 +40,11 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 | `src/muse_tok.c` | cuts text into pieces the way Muse expects, and knows its special tokens |
 | `src/muse_info.c` | prints the contents of a model file, or the tokens of a text |
 | `src/test_kernels.c` | compares the kernels with the CPU |
+| `kernels/gemv_decode.cl` | a matrix times the inputs of one token, for IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, Q4_K and Q3_K |
 | `kernels/common.cl` | layout of the stored keys and values, SiLU |
 | `kernels/norms.cl` | normalization, the residual sum, position rotation, storing keys and values |
 
-The tables for the IQ formats are in `../common/iq_tables.h`. The part of the tokenizer that all models share is in `../common/bpe_tokenizer.c`. The kernel helpers that both engines use are in `../common/kernel_common.cl`.
+The tables for the IQ formats are in `../common/iq_tables.h`. The part of the tokenizer that all models share is in `../common/bpe_tokenizer.c`. The kernel helpers that both engines use are in `../common/kernel_common.cl`, and the code that unpacks the IQ and Q4_K formats in `../common/iq_decode.cl`.
 
 The tokenizer follows the pattern in the model's original `tokenizer.json`, and gives the same tokens as the Hugging Face `tokenizers` library with that file. The only exception is characters that were added or changed in newer Unicode versions than the library uses.
 

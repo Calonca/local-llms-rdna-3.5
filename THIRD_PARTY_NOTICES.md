@@ -6,7 +6,7 @@ This repository includes or derives tables, data layouts, and code from the foll
 
 ## ggml / llama.cpp
 
-Lookup grids in `common/iq_tables.h` (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS` grids and sign tables) and GGUF/GGML quantization block definitions (`Q4_K`, `Q5_K`, `Q6_K`, `IQ*`, `MXFP4`) follow the upstream ggml / llama.cpp format and tables. The code in `muse-glimmer-30b/src/muse_gguf.c` that turns these formats into floats follows the ggml versions.
+Lookup grids in `common/iq_tables.h` (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS` grids and sign tables) and GGUF/GGML quantization block definitions (`Q4_K`, `Q5_K`, `Q6_K`, `IQ*`, `MXFP4`) follow the upstream ggml / llama.cpp format and tables. The kernels that unpack these formats, in `common/iq_decode.cl` and the kernel folders of the models, follow the same layouts. The code in `muse-glimmer-30b/src/muse_gguf.c` that turns these formats into floats follows the ggml versions.
 
 ```text
 MIT License

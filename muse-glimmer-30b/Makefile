@@ -25,7 +25,7 @@ build/muse_info: $(INFO_SRCS) $(INFO_HDRS) | build
 
 kernels: build/muse_kernels.hsaco
 
-build/muse_kernels.hsaco: $(wildcard kernels/*.cl) $(COMMON)/kernel_common.cl | build
+build/muse_kernels.hsaco: $(wildcard kernels/*.cl) $(addprefix $(COMMON)/,kernel_common.cl iq_decode.cl iq_tables.h) | build
 	$(CLANG_GPU) -x cl --target=amdgcn-amd-amdhsa -mcpu=$(GPU_ARCH) -nogpulib -O3 -I$(COMMON) -Ikernels -c kernels/muse_kernels.cl -o build/muse_kernels.o
 	$(LLD_GPU) -shared build/muse_kernels.o -o $@
 
@@ -34,9 +34,9 @@ verify-spills: build/muse_kernels.hsaco
 	@spills=$$($(READELF) --notes build/muse_kernels.hsaco | awk '/\.name:/{n=$$2} /\.private_segment_fixed_size:/{if ($$2+0 != 0) { printf "%s prv=%s\n", n, $$2; bad++ }} END{exit (bad>0)}'); \
 	if [ $$? -ne 0 ]; then echo "ERROR: register spills detected:"; echo "$$spills"; exit 1; else echo "OK: no kernel needs scratch memory"; fi
 
-TEST_SRCS := src/test_kernels.c $(COMMON)/drm_rt.c $(COMMON)/hsa_rt.c
+TEST_SRCS := src/test_kernels.c src/muse_gguf.c $(COMMON)/drm_rt.c $(COMMON)/hsa_rt.c
 
-build/test_kernels: $(TEST_SRCS) $(COMMON)/hsa_rt.h | build
+build/test_kernels: $(TEST_SRCS) src/muse_gguf.h $(COMMON)/hsa_rt.h $(COMMON)/iq_tables.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(TEST_SRCS) -o $@ -lm -ldl -lpthread
 
 # Runs the kernels on the graphics card, without a model file

@@ -1,6 +1,8 @@
-/* What the Muse Glimmer kernels share, on top of ../common/kernel_common.cl */
+/* What the Muse Glimmer kernels share, on top of ../common */
 
 #include "../../common/kernel_common.cl"
+#include "../../common/iq_tables.h"
+#include "../../common/iq_decode.cl"
 
 /* Memory for keys and values: 2 heads of 128 values per token, stored as 8 bits with one
  * 16-bit float scale per 32 values. The offsets are bytes from the start of a layer.
