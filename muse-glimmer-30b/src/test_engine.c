@@ -514,6 +514,111 @@ static void test_reuse(made_model *m) {
     muse_engine_free(fresh);
 }
 
+/* ---------------- The next token ---------------- */
+
+/* Compares the likely tokens with a calculation of all tokens on the CPU. The engine first chooses about
+ * 200 tokens by rough values, with weights of 1 bit. A made-up matrix can be so unlike its rough copy
+ * that the most likely token is not among them. So that token only counts if its rough value is one of
+ * the best 150. */
+static void test_output(made_model *m, const char *name, int texts) {
+    write_model(m, 0);
+    muse_engine *e = load_model(MAX_POS);
+    if (!e) { report(name, 1, 0, "not loaded"); return; }
+    const made_tensor *t = made_find(m, "output.weight");
+    const uint32_t N = t->N;
+    const size_t row = muse_ggml_row_bytes(t->type, WIDTH);
+    double *all = malloc(N * sizeof(double)), *rough = malloc(N * sizeof(double)), worst = 0;
+    int wrong_list = 0, wrong_first = 0, counted = 0;
+    for (int text = 0; text < texts; text++) {
+        int32_t tokens[3] = { random_token(), random_token(), random_token() };
+        muse_candidate c[MUSE_MAX_CANDIDATES];
+        if (muse_engine_read(e, tokens, 3) < 0) { wrong_list++; break; }
+        double mean = 0, most = 0;
+        #pragma omp parallel for reduction(max:most)
+        for (uint32_t r = 0; r < N; r++) {
+            float w[WIDTH];
+            double sum = 0;
+            muse_dequant_row(t->type, t->data + r * row, w, WIDTH);
+            for (int i = 0; i < WIDTH; i++) sum += (double)w[i] * e->out[i];
+            rough[r] = 0;
+            for (int g = 0; g < WIDTH; g += 64) {
+                double size = 0, x = 0;
+                for (int i = g; i < g + 64; i++) { size += fabsf(w[i]) / 64; x += w[i] >= 0 ? e->out[i] : -e->out[i]; }
+                rough[r] += size * x;
+            }
+            all[r] = sum;
+            most = fmax(most, fabs(sum));
+        }
+        /* The model caps its output at 20. With a scale that fits the made-up weights, no token gets there. */
+        e->gguf.logit_scale = (float)(15 / most);
+        for (uint32_t r = 0; r < N; r++) {
+            all[r] = 20 * tanh(all[r] * e->gguf.logit_scale / 20);
+            mean += all[r] * all[r] / N;
+        }
+        int n = muse_candidates(e, c);
+        uint32_t best = 0;
+        for (uint32_t r = 0; r < N; r++) if (all[r] > all[best]) best = r;
+        uint32_t better = 0;
+        for (uint32_t r = 0; r < N; r++) better += rough[r] > rough[best];
+        if (better < 150) { counted++; wrong_first += (uint32_t)c[0].id != best; }
+        wrong_list += n < 192;
+        int control = 0;
+        for (int i = 0; i < n; i++) {
+            if (c[i].id < 0 || (uint32_t)c[i].id >= N || (i && c[i].logit > c[i - 1].logit)) { wrong_list++; break; }
+            for (int j = 0; j < i; j++) wrong_list += c[j].id == c[i].id;
+            control += c[i].id >= 200000 && c[i].id < 200032;
+            worst = fmax(worst, fabs(c[i].logit - all[c[i].id]) / sqrt(mean));
+        }
+        wrong_list += control != (N > 200000 ? 32 : 0);
+        /* the most likely token, and the same one again */
+        uint64_t random = 1;
+        muse_sampling greedy = { 0 };
+        wrong_first += muse_engine_next(e, &greedy, &random) != c[0].id || muse_engine_next(e, &greedy, &random) != c[0].id;
+    }
+    printf("%s, %d of %d texts counted:\n", name, counted, texts);
+    report("  the most likely token", wrong_first, 0, "wrong");
+    report("  order, no token twice, control tokens", wrong_list, 0, "wrong");
+    report("  values", worst, 1e-5, "error / rms");
+    free(all);
+    free(rough);
+    muse_engine_free(e);
+}
+
+/* Picks many tokens from a list with known chances. Needs no graphics card. */
+static void test_sampling(void) {
+    static const float logits[6] = { 2, 1, 0.5f, 0, -1, -3 };
+    static const struct { const char *name; muse_sampling s; int left; } cases[] = {
+        { "temperature 1", { .temperature = 1 }, 6 }, { "temperature 0.5", { .temperature = 0.5f }, 6 },
+        { "temperature 0", { .temperature = 0, .top_k = 3 }, 1 }, { "top_k 3", { .temperature = 1, .top_k = 3 }, 3 },
+        { "min_p 0.2", { .temperature = 1, .min_p = 0.2f }, 3 },   /* e^-1.5 = 0.22, e^-2 = 0.14 */
+        { "top_p 0.8", { .temperature = 1, .top_p = 0.8f }, 3 },   /* 0.56 + 0.21 + 0.12 */
+        { "top_k 4 and top_p 0.7", { .temperature = 1, .top_k = 4, .top_p = 0.7f }, 2 } };
+    enum { PICKS = 200000 };
+    uint64_t random = 42;
+    for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+        muse_candidate c[6];
+        int count[6] = { 0 };
+        for (int i = 0; i < 6; i++) c[i] = (muse_candidate){ .id = 10 + i, .logit = logits[i] };
+        int n = muse_chances(c, 6, &cases[k].s);
+        for (int i = 0; i < PICKS; i++) count[muse_pick(c, n, &random) - 10]++;
+        double sum = 0, worst = n == cases[k].left ? 0 : INFINITY, t = cases[k].s.temperature;
+        for (int i = 0; i < n; i++) sum += t > 0 ? exp(logits[i] / t) : 1;
+        for (int i = 0; i < 6; i++) {
+            double want = i < n ? (t > 0 ? exp(logits[i] / t) : 1) / sum : 0;
+            worst = fmax(worst, fabs((double)count[i] / PICKS - want));
+        }
+        report(cases[k].name, worst, 0.005, "share of the picks");
+    }
+    /* a token in the text gets less likely, whether its value is above or below 0, and only once */
+    muse_candidate c[6];
+    for (int i = 0; i < 6; i++) c[i] = (muse_candidate){ .id = 10 + i, .logit = logits[i] };
+    muse_repeat_penalty(c, 6, (int32_t[]){ 10, 10, 14, 99 }, 4, 2.5f);
+    static const int order[6] = { 11, 10, 12, 13, 14, 15 };
+    int wrong = c[1].logit != 2 / 2.5f || c[4].logit != -2.5f;
+    for (int i = 0; i < 6; i++) wrong += c[i].id != order[i];
+    report("repeat penalty", wrong, 0, "wrong");
+}
+
 static void change_format(made_model *m, const char *name, uint32_t type) {
     made_tensor *t = made_find(m, name);
     t->type = type;
@@ -527,6 +632,8 @@ int main(int argc, char **argv) {
     test_load(m);
     test_refused(m);
     test_pieces(m, "many tokens at once", all ? 4300 : 300);
+    test_output(m, "next token", all ? 20 : 2);
+    test_sampling();
     if (!all) goto end;
     test_reuse(m);
     test_one_token(m);
@@ -540,6 +647,18 @@ int main(int argc, char **argv) {
     change_format(m, "blk.0.ffn_gate.weight", MUSE_T_Q3_K);
     change_format(m, "blk.2.attn_output.weight", MUSE_T_IQ4_XS);
     test_pieces(m, "formats without a kernel for many tokens", 299);
+    /* an output matrix that the CPU has to multiply, then as many tokens as the real model has */
+    static const uint32_t types[] = { MUSE_T_IQ2_XXS, MUSE_T_Q8_0, MUSE_T_IQ4_XS };
+    for (int i = 0; i < 3; i++) {
+        change_format(m, "output.weight", types[i]);
+        test_output(m, muse_ggml_type_name(types[i]), 5);
+    }
+    m->vocab = made_find(m, "token_embd.weight")->N = made_find(m, "output.weight")->N = 202048;
+    change_format(m, "token_embd.weight", MUSE_T_Q3_K);
+    change_format(m, "output.weight", MUSE_T_IQ3_S);
+    test_output(m, "next token of 202048", 5);
+    change_format(m, "output.weight", MUSE_T_Q4_K);
+    test_output(m, "next token of 202048, Q4_K", 5);
 end:
     free_model(m);
     unlink(model_path);

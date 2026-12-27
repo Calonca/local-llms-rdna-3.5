@@ -39,7 +39,7 @@ TEST_SRCS := src/test_kernels.c src/muse_gguf.c $(COMMON)/drm_rt.c $(COMMON)/hsa
 build/test_kernels: $(TEST_SRCS) src/test_common.h src/muse_gguf.h $(COMMON)/hsa_rt.h $(COMMON)/iq_tables.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(TEST_SRCS) -o $@ -lm -ldl -lpthread
 
-ENGINE_SRCS := src/muse_load.c src/muse_forward.c src/muse_gguf.c $(COMMON)/drm_rt.c $(COMMON)/hsa_rt.c
+ENGINE_SRCS := src/muse_load.c src/muse_forward.c src/muse_output.c src/muse_gguf.c $(COMMON)/drm_rt.c $(COMMON)/hsa_rt.c
 ENGINE_HDRS := src/muse_engine.h src/muse_engine_int.h src/muse_gguf.h $(COMMON)/hsa_rt.h $(COMMON)/iq_tables.h
 
 build/test_engine: src/test_engine.c src/test_common.h $(ENGINE_SRCS) $(ENGINE_HDRS) | build
@@ -57,7 +57,7 @@ CPU_RT     := build/cpu/kernels.o build/cpu/calls.o build/cpu/cpu_rt.o
 CPU_FLAGS  := -O2 -Wall -Wextra -fopenmp -Itest_cpu $(CPPFLAGS)
 # clang's OpenMP library is not always where programs look for it
 CPU_LIBS   := -lm -Wl,-rpath,$(dir $(shell $(CLANG_GPU) -print-file-name=libomp.so))
-CPU_ENGINE := src/muse_load.c src/muse_forward.c src/muse_gguf.c
+CPU_ENGINE := src/muse_load.c src/muse_forward.c src/muse_output.c src/muse_gguf.c
 
 build/cpu/kernels.o: $(wildcard kernels/*.cl) $(addprefix $(COMMON)/,kernel_common.cl iq_decode.cl iq_tables.h) test_cpu/builtins.h test_cpu/kernels_to_cpu.py
 	mkdir -p build/cpu
