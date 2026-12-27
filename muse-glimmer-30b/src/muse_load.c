@@ -14,9 +14,9 @@
 static const struct { uint32_t type; const char *name; bool ffn, many; } formats[] = {
     { MUSE_T_IQ2_XXS, "iq2xxs", true, true }, { MUSE_T_IQ2_S, "iq2s", true, true }, { MUSE_T_IQ3_XXS, "iq3xxs", true, true },
     { MUSE_T_IQ3_S, "iq3s", true, true }, { MUSE_T_Q4_K, "q4k", true, true }, { MUSE_T_Q3_K, "q3k", true, false },
-    { MUSE_T_IQ2_XS, "iq2xs", false, false }, { MUSE_T_Q2_K, "q2k", false, false }, { MUSE_T_Q2_0, "q20", false, false },
-    { MUSE_T_IQ1_S, "iq1s", false, false }, { MUSE_T_IQ1_M, "iq1m", false, false }, { MUSE_T_IQ4_XS, "iq4xs", false, false },
-    { MUSE_T_Q8_0, "q80", false, false } };
+    { MUSE_T_IQ2_XS, "iq2xs", false, true }, { MUSE_T_Q2_K, "q2k", false, false }, { MUSE_T_Q2_0, "q20", false, false },
+    { MUSE_T_IQ1_S, "iq1s", false, true }, { MUSE_T_IQ1_M, "iq1m", false, false }, { MUSE_T_IQ4_XS, "iq4xs", false, true },
+    { MUSE_T_Q5_K, "q5k", false, true }, { MUSE_T_Q8_0, "q80", false, false } };
 
 static int find_kernel(muse_engine *e, const char *start, const char *format, bool *ok) {
     char name[64];
@@ -31,20 +31,23 @@ static int find_kernel(muse_engine *e, const char *start, const char *format, bo
 
 static bool find_kernels(muse_engine *e) {
     bool ok = true;
-    for (int t = 0; t < MUSE_N_TYPES; t++) e->k_one[t] = e->k_ffn_one[t] = e->k_ffn_wide[t] = -1;
+    for (int t = 0; t < MUSE_N_TYPES; t++) e->k_one[t] = e->k_ffn_one[t] = e->k_ffn_wide[t] = e->k_exact[t] = -1;
     for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
         uint32_t t = formats[i].type;
         e->k_one[t] = find_kernel(e, "dense_gemv_", formats[i].name, &ok);
         if (formats[i].ffn) e->k_ffn_one[t] = find_kernel(e, "ffn_gu_silu_q8_", formats[i].name, &ok);
         if (!formats[i].many) continue;
-        static const struct { const char *name; uint32_t rows; } few[2][3] = {
+        static const struct { const char *name; uint32_t rows; } few[3][3] = {
             { { "dense_check_b8_", 128 }, { "dense_check_b8_", 128 }, { "dense_check_b16_", 64 } },
-            { { "dense_gemv_b8_", 8 }, { "dense_wmma_v8_", 32 }, { "dense_wmma_v16_", 32 } } };
-        int q4k = t == MUSE_T_Q4_K; /* it has its own kernels for up to 16 tokens */
-        for (int j = 0; j < 3; j++) e->k_many[t][j] = (muse_many){ find_kernel(e, few[q4k][j].name, formats[i].name, &ok), few[q4k][j].rows };
+            { { "dense_gemv_b8_", 8 }, { "dense_wmma_v8_", 32 }, { "dense_wmma_v16_", 32 } },
+            { { "dense_wmma128_", 64 }, { "dense_wmma128_", 64 }, { "dense_wmma128_", 64 } } };
+        /* Q4_K has its own kernels for up to 16 tokens. Q5_K has none: the model file that has it
+         * uses it only for small matrices, and the kernel for 17 to 96 tokens does these too. */
+        int own = t == MUSE_T_Q4_K ? 1 : t == MUSE_T_Q5_K ? 2 : 0;
+        for (int j = 0; j < 3; j++) e->k_many[t][j] = (muse_many){ find_kernel(e, few[own][j].name, formats[i].name, &ok), few[own][j].rows };
         e->k_many[t][3] = (muse_many){ find_kernel(e, "dense_wmma128_", formats[i].name, &ok), 64 };
         e->k_many[t][4] = (muse_many){ find_kernel(e, "dense_wmma256_s256_", formats[i].name, &ok), 32 };
-        if (!q4k) e->k_ffn_wide[t] = find_kernel(e, "dense_wmma256_s256_ffn_gu_", formats[i].name, &ok);
+        if (formats[i].ffn && !own) e->k_ffn_wide[t] = find_kernel(e, "dense_wmma256_s256_ffn_gu_", formats[i].name, &ok);
     }
     static const char *attention[ATTN_KINDS] = { "gated_q8", "splitk", "splitk_b8", "prefill_wmma_q8" };
     for (int i = 0; i < ATTN_KINDS; i++) {
@@ -60,7 +63,8 @@ static bool find_kernels(muse_engine *e) {
     e->k_silu_mul   = find_kernel(e, "silu_mul_quant_q8", "", &ok);
     e->k_rough      = find_kernel(e, "lm_head_q1f_top", "", &ok);
     e->k_select     = find_kernel(e, "lm_select_top_pairs", "", &ok);
-    e->k_exact      = find_kernel(e, "lm_head_stage2_iq3s", "", &ok);
+    e->k_exact[MUSE_T_IQ3_S]   = find_kernel(e, "lm_head_stage2_", "iq3s", &ok);
+    e->k_exact[MUSE_T_IQ3_XXS] = find_kernel(e, "lm_head_stage2_", "iq3xxs", &ok);
     return ok;
 }
 
@@ -298,7 +302,7 @@ static bool load_all(muse_engine *e, const muse_load_opts *opts) {
     char path[4096];
     int len = snprintf(path, sizeof(path), "%s%s", opts->q1f_path ? opts->q1f_path : opts->gguf_path, opts->q1f_path ? "" : ".q1f");
     if (len < 0 || (size_t)len >= sizeof(path) || !load_q1f(e, path)) return false;
-    if (e->t_output->type == MUSE_T_IQ3_S && !(e->output = load(e, e->t_output, false))) return false;
+    if (e->t_output->type < MUSE_N_TYPES && e->k_exact[e->t_output->type] >= 0 && !(e->output = load(e, e->t_output, false))) return false;
     if (!load_norm(e, &e->output_norm, "output_norm.weight", e->D)) return false;
     for (uint32_t il = 0; il < g->n_layer; il++) if (!load_layer(e, il)) return false;
     return alloc_work(e) && sizes_fit(e);

@@ -3,7 +3,8 @@
  *   1. lm_head_q1f_top works out a rough value for every token, from a copy of the matrix with 1 bit
  *      per weight (blk_q1f, made by muse_build_q1f_file)
  *   2. lm_select_top_pairs picks the best of them
- *   3. lm_head_stage2_iq3s works out the exact values of those few with the real matrix */
+ *   3. lm_head_stage2_T works out the exact values of those few with the real matrix, in the
+ *      format IQ3_S or IQ3_XXS */
 
 /* Sum of the inputs whose bit is set. m: the 32 bits, unpacked to bytes of 0 and 1. */
 static inline int32_t dot_q1f_32_unpacked(const uint32_t m[8], uint4_t xa, uint4_t xb) {
@@ -120,7 +121,7 @@ __kernel void lm_head_q1f_top(
 #undef LM_Q1F_REDUCE
 
 /* Room for the chosen tokens of one text. The list is cut at LM_LIST; the rest is for the tokens that
- * lm_head_stage2_iq3s adds. */
+ * lm_head_stage2_T adds. */
 #define LM_TARGET 2048u
 #define LM_LIST   2112u
 #define LM_ROOM   2176u
@@ -224,84 +225,88 @@ __kernel void lm_select_top_pairs(
     }
 }
 
-/* The exact values of the chosen tokens: row of W_out (IQ3_S) * H_f32
+/* The exact values of the chosen tokens: row of W_out * H_f32
  * Adds the control tokens 200000 to 200031, and extra_ids[t] if it is a token. They can come twice.
  *   out_ids, out_raw [B, LM_ROOM]
  *   Grid: (ceil(tokens / 8) * 256, B, 1), groups of 256: one wave per token */
-__kernel void lm_head_stage2_iq3s(
-    __global const uint8_t  *W_out,
-    __global const float    *H_f32,
-    __global const uint32_t *cand_ids,
-    __global const uint32_t *cand_cnt,
-    __global const int32_t  *extra_ids,
-    __global uint32_t       *out_ids,
-    __global float          *out_raw,
-    __global uint32_t       *out_cnt,
-    uint32_t N,
-    uint32_t K,
-    uint32_t B,
-    uint32_t max_raw_cands)
-{
-    uint32_t t    = wg_y();
-    uint32_t lid  = lid_x();
-    uint32_t wave = lid >> 5;
-    uint32_t lane = lid & 31u;
-    if (t >= B) return;
-
-    __local uint32_t l_grid[512];
-    for (uint32_t i = lid; i < 512u; i += 256u) l_grid[i] = iq3s_grid[i];
-    wg_barrier();
-
-    uint32_t n_raw = cand_cnt[t];
-    if (n_raw > max_raw_cands) n_raw = max_raw_cands;
-    int32_t ex_id = (extra_ids != 0) ? extra_ids[t] : -1;
-    uint32_t n_sp = (N > 200000u) ? ((N - 200000u < 32u) ? (N - 200000u) : 32u) : 0u;
-    uint32_t n_ex = (ex_id >= 0 && (uint32_t)ex_id < N) ? 1u : 0u;
-    uint32_t n_tot = n_raw + n_sp + n_ex;
-    if (wg_x() == 0u && lid == 0u) out_cnt[t] = n_tot;
-
-    uint32_t ci = wg_x() * 8u + wave;
-    if (ci >= n_tot) return;
-
-    uint32_t id;
-    if (ci < n_raw) {
-        id = cand_ids[(uint64_t)t * LM_ROOM + ci];
-    } else if (ci < n_raw + n_sp) {
-        id = 200000u + (ci - n_raw);
-    } else {
-        id = (uint32_t)ex_id;
-    }
-    if (id >= N) id = 0u;
-
-    uint32_t nb = K >> 8;
-    uint32_t ns = K >> 5;
-    uint64_t row_off = (uint64_t)id * (uint64_t)nb * 110ULL;
-    const __global float *hp = H_f32 + (uint64_t)t * K;
-
-    float acc = 0.0f;
-    #pragma clang loop unroll(disable)
-    for (uint32_t s = lane; s < ns; s += 32u) {
-        const __global uint8_t *blk = W_out + row_off + (uint64_t)(s >> 3) * 110ULL;
-        float ds = iq_block_d_std(blk);
-        uint32_t w8[8];
-        float db;
-        decode_iq3s_32_lds(blk, s & 7u, ds, l_grid, w8, &db);
-        const __global float4_t *xp = (const __global float4_t *)(hp + (s << 5));
-        float loc = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            uint32_t w = w8[j];
-            float4_t xv = xp[j];
-            loc += (float)(int8_t)(w      ) * xv.x
-                 + (float)(int8_t)(w >>  8) * xv.y
-                 + (float)(int8_t)(w >> 16) * xv.z
-                 + (float)(int8_t)(w >> 24) * xv.w;
-        }
-        acc += db * loc;
-    }
-    float raw = wave32_sum(acc);
-    if (lane == 0u) {
-        out_ids[(uint64_t)t * LM_ROOM + ci] = id;
-        out_raw[(uint64_t)t * LM_ROOM + ci] = raw;
-    }
+#define DEFINE_LM_STAGE2(T, BYTES, GRID_SRC, GRID_N) \
+__kernel void lm_head_stage2_##T( \
+    __global const uint8_t  *W_out, \
+    __global const float    *H_f32, \
+    __global const uint32_t *cand_ids, \
+    __global const uint32_t *cand_cnt, \
+    __global const int32_t  *extra_ids, \
+    __global uint32_t       *out_ids, \
+    __global float          *out_raw, \
+    __global uint32_t       *out_cnt, \
+    uint32_t N, \
+    uint32_t K, \
+    uint32_t B, \
+    uint32_t max_raw_cands) \
+{ \
+    uint32_t t    = wg_y(); \
+    uint32_t lid  = lid_x(); \
+    uint32_t wave = lid >> 5; \
+    uint32_t lane = lid & 31u; \
+    if (t >= B) return; \
+ \
+    __local uint32_t l_grid[GRID_N]; \
+    for (uint32_t i = lid; i < (uint32_t)(GRID_N); i += 256u) l_grid[i] = GRID_SRC[i]; \
+    wg_barrier(); \
+ \
+    uint32_t n_raw = cand_cnt[t]; \
+    if (n_raw > max_raw_cands) n_raw = max_raw_cands; \
+    int32_t ex_id = (extra_ids != 0) ? extra_ids[t] : -1; \
+    uint32_t n_sp = (N > 200000u) ? ((N - 200000u < 32u) ? (N - 200000u) : 32u) : 0u; \
+    uint32_t n_ex = (ex_id >= 0 && (uint32_t)ex_id < N) ? 1u : 0u; \
+    uint32_t n_tot = n_raw + n_sp + n_ex; \
+    if (wg_x() == 0u && lid == 0u) out_cnt[t] = n_tot; \
+ \
+    uint32_t ci = wg_x() * 8u + wave; \
+    if (ci >= n_tot) return; \
+ \
+    uint32_t id; \
+    if (ci < n_raw) { \
+        id = cand_ids[(uint64_t)t * LM_ROOM + ci]; \
+    } else if (ci < n_raw + n_sp) { \
+        id = 200000u + (ci - n_raw); \
+    } else { \
+        id = (uint32_t)ex_id; \
+    } \
+    if (id >= N) id = 0u; \
+ \
+    uint32_t nb = K >> 8; \
+    uint32_t ns = K >> 5; \
+    uint64_t row_off = (uint64_t)id * (uint64_t)nb * (uint64_t)(BYTES); \
+    const __global float *hp = H_f32 + (uint64_t)t * K; \
+ \
+    float acc = 0.0f; \
+    _Pragma("clang loop unroll(disable)") \
+    for (uint32_t s = lane; s < ns; s += 32u) { \
+        const __global uint8_t *blk = W_out + row_off + (uint64_t)(s >> 3) * (uint64_t)(BYTES); \
+        float ds = iq_block_d_std(blk); \
+        uint32_t w8[8]; \
+        float db; \
+        decode_##T##_32_lds(blk, s & 7u, ds, l_grid, w8, &db); \
+        const __global float4_t *xp = (const __global float4_t *)(hp + (s << 5)); \
+        float loc = 0.0f; \
+        _Pragma("unroll") \
+        for (int j = 0; j < 8; j++) { \
+            uint32_t w = w8[j]; \
+            float4_t xv = xp[j]; \
+            loc += (float)(int8_t)(w      ) * xv.x \
+                 + (float)(int8_t)(w >>  8) * xv.y \
+                 + (float)(int8_t)(w >> 16) * xv.z \
+                 + (float)(int8_t)(w >> 24) * xv.w; \
+        } \
+        acc += db * loc; \
+    } \
+    float raw = wave32_sum(acc); \
+    if (lane == 0u) { \
+        out_ids[(uint64_t)t * LM_ROOM + ci] = id; \
+        out_raw[(uint64_t)t * LM_ROOM + ci] = raw; \
+    } \
 }
+
+DEFINE_LM_STAGE2(iq3s,   110, iq3s_grid,   512)
+DEFINE_LM_STAGE2(iq3xxs,  98, iq3xxs_grid, 256)

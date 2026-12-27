@@ -41,7 +41,7 @@ int muse_candidates(muse_engine *e, muse_candidate *c) {
     if (e->output) {
         struct { const void *W, *H, *best, *count, *more; void *id, *value, *n; uint32_t N, K, n_texts, max; }
             exact = { e->output, e->out, e->best, e->n_best, e->more, e->exact_id, e->exact, e->n_exact, N, D, 1, MAX_BEST };
-        run(e, e->k_exact, (MAX_BEST + N_CONTROL + 1 + 7) / 8, &exact, sizeof(exact));
+        run(e, e->k_exact[e->t_output->type], (MAX_BEST + N_CONTROL + 1 + 7) / 8, &exact, sizeof(exact));
     }
     drm_rt_sync(&e->rt);
 
@@ -54,7 +54,7 @@ int muse_candidates(muse_engine *e, muse_candidate *c) {
             c[n++] = (muse_candidate){ .id = id, .logit = to_logit(e, e->exact[i]) };
         }
     } else {
-        /* The kernel for the exact values knows only IQ3_S, so the CPU does it */
+        /* The kernel for the exact values does not know this format, so the CPU does it */
         for (uint32_t i = 0; i < *e->n_best && i < MAX_BEST; i++) c[n++].id = (int32_t)e->best[i];
         for (int32_t id = CONTROL; id < CONTROL + N_CONTROL && (uint32_t)id < N; id++) if (!has(c, n, id)) c[n++].id = id;
         const uint8_t *w = e->map + e->gguf.data_offset + e->t_output->offset;

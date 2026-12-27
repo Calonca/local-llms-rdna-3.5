@@ -41,7 +41,8 @@ static void made_add(made_model *m, int *n, int layer, const char *name, uint32_
 
 /* Four layers with the real attention sizes, but narrow. The formats differ from layer to layer. */
 static made_model *make_model(void) {
-    static const uint32_t types[] = { MUSE_T_IQ2_XXS, MUSE_T_IQ3_S, MUSE_T_Q4_K, MUSE_T_IQ2_S, MUSE_T_IQ3_XXS };
+    static const uint32_t types[] = { MUSE_T_IQ2_XXS, MUSE_T_IQ4_XS, MUSE_T_IQ3_S, MUSE_T_IQ2_S, MUSE_T_IQ3_XXS,
+                                      MUSE_T_Q5_K, MUSE_T_IQ1_S, MUSE_T_IQ2_XS, MUSE_T_Q4_K };
     made_model *m = calloc(1, sizeof(*m));
     int n = 0, f = 0;
     m->vocab = VOCAB;
@@ -54,8 +55,8 @@ static made_model *make_model(void) {
         const struct { const char *name; uint32_t N, K; } mats[] = {
             { "attn_q", 4096, WIDTH }, { "attn_k", 256, WIDTH }, { "attn_v", 256, WIDTH }, { "attn_gate", 4096, WIDTH },
             { "attn_output", WIDTH, 4096 }, { "ffn_down", WIDTH, FF }, { "ffn_gate", FF, WIDTH }, { "ffn_up", FF, WIDTH } };
-        for (int i = 0; i < 8; i++) { /* gate and up have the same format, as in the real model */
-            made_add(m, &n, l, mats[i].name, types[f % 5], mats[i].N, mats[i].K);
+        for (int i = 0; i < 8; i++) { /* gate and up have the same format, as in one of the real models */
+            made_add(m, &n, l, mats[i].name, types[f % (sizeof(types) / sizeof(types[0]))], mats[i].N, mats[i].K);
             if (i != 6) f++;
         }
         const char *norms[] = { "attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm", "attn_q_norm", "attn_k_norm" };
@@ -168,7 +169,7 @@ static void test_refused(made_model *m) {
     t->N = 128;
     check_refused(m, "refused: matrix too small", 0);
     t->N = old.N;
-    t->type = MUSE_T_Q5_K;
+    t->type = MUSE_T_Q6_K;
     t->data = NULL;
     made_fill(t);
     check_refused(m, "refused: format without kernels", 0);
@@ -645,8 +646,10 @@ int main(int argc, char **argv) {
     test_pieces(m, "gate and up in different formats", 4300);
     change_format(m, "blk.0.attn_v.weight", MUSE_T_Q8_0);
     change_format(m, "blk.0.ffn_gate.weight", MUSE_T_Q3_K);
-    change_format(m, "blk.2.attn_output.weight", MUSE_T_IQ4_XS);
+    change_format(m, "blk.2.attn_output.weight", MUSE_T_IQ1_M);
     test_pieces(m, "formats without a kernel for many tokens", 299);
+    change_format(m, "output.weight", MUSE_T_IQ3_XXS);
+    test_output(m, "next token, IQ3_XXS", 5);
     /* an output matrix that the CPU has to multiply, then as many tokens as the real model has */
     static const uint32_t types[] = { MUSE_T_IQ2_XXS, MUSE_T_Q8_0, MUSE_T_IQ4_XS };
     for (int i = 0; i < 3; i++) {

@@ -366,9 +366,9 @@ static void test_attentions(void) {
 static const struct { uint32_t type; const char *name; int ffn, many; } formats[] = {
     { MUSE_T_IQ2_XXS, "iq2xxs", 2, 1 }, { MUSE_T_IQ2_S, "iq2s", 2, 1 }, { MUSE_T_IQ3_XXS, "iq3xxs", 2, 1 },
     { MUSE_T_IQ3_S, "iq3s", 2, 1 }, { MUSE_T_Q4_K, "q4k", 1, 1 }, { MUSE_T_Q3_K, "q3k", 1, 0 },
-    { MUSE_T_IQ2_XS, "iq2xs", 0, 0 }, { MUSE_T_Q2_K, "q2k", 0, 0 }, { MUSE_T_Q2_0, "q20", 0, 0 },
-    { MUSE_T_IQ1_S, "iq1s", 0, 0 }, { MUSE_T_IQ1_M, "iq1m", 0, 0 }, { MUSE_T_IQ4_XS, "iq4xs", 0, 0 },
-    { MUSE_T_Q8_0, "q80", 0, 0 } };
+    { MUSE_T_IQ2_XS, "iq2xs", 0, 1 }, { MUSE_T_Q2_K, "q2k", 0, 0 }, { MUSE_T_Q2_0, "q20", 0, 0 },
+    { MUSE_T_IQ1_S, "iq1s", 0, 1 }, { MUSE_T_IQ1_M, "iq1m", 0, 0 }, { MUSE_T_IQ4_XS, "iq4xs", 0, 1 },
+    { MUSE_T_Q5_K, "q5k", 0, 1 }, { MUSE_T_Q8_0, "q80", 0, 0 } };
 
 /* Row of a matrix times the inputs */
 static double dot(const float *w, const act64 *x, uint32_t k) {
@@ -485,6 +485,7 @@ static void test_many(int f, const uint8_t *W, uint32_t N, uint32_t K, int wide)
         { "dense_check_b16_%s", 9, 64, 0 }, { "dense_check_b16_%s", 16, 64, 0 },
         { "dense_gemv_b8_%s", 2, 8, 0 }, { "dense_gemv_b8_%s", 6, 8, 0 }, { "dense_wmma_v8_%s", 7, 32, 0 },
         { "dense_wmma_v16_%s", 9, 32, 0 }, { "dense_wmma_v16_%s", 16, 32, 0 },
+        { "dense_wmma128_%s", 2, 64, 0 }, { "dense_wmma128_%s", 16, 64, 0 }, /* only Q5_K */
         { "dense_wmma128_%s", 17, 64, 0 }, { "dense_wmma128_%s", 96, 64, 0 },
         { "dense_wmma256_s256_%s", 97, 32, 1 }, { "dense_wmma256_s256_%s", 256, 32, 1 } };
     const uint32_t MAXB = wide ? 256 : 96;
@@ -506,8 +507,11 @@ static void test_many(int f, const uint8_t *W, uint32_t N, uint32_t K, int wide)
         free(w);
     }
     for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
-        int check = strstr(sizes[s].kernel, "check") != NULL; /* not for Q4_K, which has its own kernels */
-        if (sizes[s].wide != wide || (sizes[s].tokens <= 16 && check == (formats[f].type == MUSE_T_Q4_K))) continue;
+        if (sizes[s].wide != wide) continue;
+        if (sizes[s].tokens <= 16) { /* which kind of kernel the format uses for so few */
+            uint32_t t = formats[f].type, of = strstr(sizes[s].kernel, "check") ? 0 : strstr(sizes[s].kernel, "wmma128") ? MUSE_T_Q5_K : MUSE_T_Q4_K;
+            if (of != (t == MUSE_T_Q4_K || t == MUSE_T_Q5_K ? t : 0)) continue;
+        }
         uint32_t tokens = sizes[s].tokens, groups = (N + sizes[s].rows - 1) / sizes[s].rows;
         char name[64], label[80];
         snprintf(name, sizeof(name), sizes[s].kernel, formats[f].name);
@@ -550,15 +554,15 @@ static void test_half(void) {
 }
 
 /* The output layer with a made-up matrix: the file with 1 bit per weight and the three kernels */
-static void test_output_layer(uint32_t N, uint32_t K) {
+static void test_output_layer(uint32_t type, const char *kernel, uint32_t N, uint32_t K) {
     enum { TOKENS = 9, BEST = 2048, MAX_BEST = BEST + 64, ROOM = MAX_BEST + 64 };
-    size_t row = muse_ggml_row_bytes(MUSE_T_IQ3_S, K);
+    size_t row = muse_ggml_row_bytes(type, K);
     uint8_t *W = gpu_alloc(N * row);
-    random_matrix(MUSE_T_IQ3_S, W, N * row);
+    random_matrix(type, W, N * row);
 
     /* a file with only this matrix, and what muse_gguf_open would say about it */
     char path[] = "build/test_XXXXXX", copy[64];
-    muse_gguf_tensor t = { .name = "output.weight", .type = MUSE_T_IQ3_S, .ndims = 4, .dims = { K, N, 1, 1 }, .nbytes = N * row };
+    muse_gguf_tensor t = { .name = "output.weight", .type = type, .ndims = 4, .dims = { K, N, 1, 1 }, .nbytes = N * row };
     muse_gguf file = { .fd = mkstemp(path), .n_vocab = N, .n_embd = K, .n_tensors = 1, .tensors = &t };
     snprintf(copy, sizeof(copy), "%s.q1f", path);
     uint64_t bytes = 0;
@@ -591,7 +595,7 @@ static void test_output_layer(uint32_t N, uint32_t K) {
     #pragma omp parallel for
     for (uint32_t r = 0; r < N; r++) {
         float w[8192];
-        muse_dequant_row(MUSE_T_IQ3_S, W + r * row, w, K);
+        muse_dequant_row(type, W + r * row, w, K);
         for (uint32_t b = 0; b < TOKENS; b++) {
             double sum = 0;
             for (uint32_t i = 0; i < K; i++) sum += (double)w[i] * H[b * K + i];
@@ -655,7 +659,7 @@ static void test_output_layer(uint32_t N, uint32_t K) {
     float *out = gpu_alloc(TOKENS * ROOM * sizeof(float));
     struct { void *W, *H, *best, *count, *more, *out_id, *out, *out_count; uint32_t N, K, B, max; }
         e = { W, H, best, count, more, out_id, out, out_count, N, K, TOKENS, MAX_BEST };
-    run("lm_head_stage2_iq3s", (MAX_BEST + 33 + 7) / 8, TOKENS, 256, &e, sizeof(e));
+    run(kernel, (MAX_BEST + 33 + 7) / 8, TOKENS, 256, &e, sizeof(e));
     float got[ROOM];
     double want[ROOM], worst = 0;
     for (uint32_t b = 0; b < TOKENS; b++) {
@@ -670,7 +674,7 @@ static void test_output_layer(uint32_t N, uint32_t K) {
         double err = same ? floats_error(got, want, n) : INFINITY;
         if (!(err <= worst)) worst = err;
     }
-    report("lm_head_stage2_iq3s", worst, 1e-5, "error / rms");
+    report(kernel, worst, 1e-5, "error / rms");
 
     drm_rt_free(&rt, W); drm_rt_free(&rt, W1); drm_rt_free(&rt, X); drm_rt_free(&rt, H); drm_rt_free(&rt, value);
     drm_rt_free(&rt, id); drm_rt_free(&rt, best); drm_rt_free(&rt, count); drm_rt_free(&rt, more);
@@ -753,8 +757,10 @@ int main(int argc, char **argv) {
     test_quant_f16();
     for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) test_matrix((int)f, path ? &model : NULL);
     test_half();
-    test_output_layer(202048, 512); /* all tokens of the model, but shorter rows */
-    test_output_layer(5000, 6656);
+    test_output_layer(MUSE_T_IQ3_S, "lm_head_stage2_iq3s", 202048, 512); /* all tokens of the model, but shorter rows */
+    test_output_layer(MUSE_T_IQ3_S, "lm_head_stage2_iq3s", 5000, 6656);
+    test_output_layer(MUSE_T_IQ3_XXS, "lm_head_stage2_iq3xxs", 202048, 512);
+    test_output_layer(MUSE_T_IQ3_XXS, "lm_head_stage2_iq3xxs", 5000, 6656);
     if (path) muse_gguf_close(&model);
     drm_rt_shutdown(&rt);
     if (bad) printf("%d WRONG\n", bad);

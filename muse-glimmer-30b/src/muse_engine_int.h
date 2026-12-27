@@ -58,12 +58,12 @@ struct muse_engine {
     /* Attention, for layers with a window and for the others */
     int k_window[ATTN_KINDS], k_global[ATTN_KINDS];
     int k_embed, k_store_kv, k_join_parts, k_add_norm, k_silu_mul;
-    int k_rough, k_select, k_exact; /* the output layer */
+    int k_rough, k_select, k_exact[MUSE_N_TYPES]; /* the output layer */
 
     muse_layer    layers[MUSE_MAX_LAYERS];
     float        *output_norm;
     muse_blk_q1f *output_q1f;
-    void         *output;       /* output.weight if it is IQ3_S, else NULL */
+    void         *output;       /* output.weight if there is a k_exact for its format, else NULL */
 
     /* The file, mapped: token_embd.weight is read from here row by row */
     const uint8_t          *map;
