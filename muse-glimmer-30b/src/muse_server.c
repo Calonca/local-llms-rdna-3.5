@@ -414,8 +414,8 @@ static void send_end(reply *r, const char *why, uint32_t n_prompt, uint32_t n_ne
 
 /* ---------------- One conversation ---------------- */
 
-/* Writes until the model ends its answer. Returns why it stopped, or NULL if the client is gone or the
- * engine failed. */
+/* Writes until the model ends its answer. Returns why it stopped, or NULL if the client is gone, the
+ * server stops or the engine failed. */
 static const char *write_answer(server *s, chat_request *q, reply *r, muse_tokens *text, uint32_t limit) {
     muse_reader reader = { .tok = s->tok, .has_tools = q->tools != NULL };
     sbuf piece, call;
@@ -443,7 +443,8 @@ static const char *write_answer(server *s, chat_request *q, reply *r, muse_token
             break;
         }
         send_sign_of_life(r, text->n, limit);
-        if (r->gone || http_client_gone(r->c->fd) || stop_now) { r->gone = true; why = NULL; break; }
+        if (http_client_gone(r->c->fd)) r->gone = true;
+        if (r->gone || stop_now) { why = NULL; break; }
         if (text->n < limit && muse_engine_read(s->engine, text->id, text->n) < 0) { why = NULL; break; }
     }
     sb_free(&call);
@@ -490,14 +491,16 @@ static void chat(server *s, const client *c, const jval *req) {
     const double read = seconds();
     if (same >= 0) why = write_answer(s, &q, &r, &text, limit);
     const uint32_t n_new = text.n - n_prompt;
+    const char *problem = stop_now ? "the server is stopping" : "the engine failed";
     if (why && !r.gone) send_end(&r, why, n_prompt, n_new, (uint32_t)same);
-    else if (!r.gone && !r.stream) send_error(c, 500, "Internal Server Error", "the engine failed");
+    else if (!r.gone && !r.stream) send_error(c, stop_now ? 503 : 500, stop_now ? "Service Unavailable" : "Internal Server Error", problem);
     else if (!r.gone) {
-        static const char failed[] = "data: {\"error\":{\"message\":\"the engine failed\",\"type\":\"server_error\"}}\n\n";
-        send_chunk(&r, failed, sizeof(failed) - 1);
+        char chunk[128];
+        int len = snprintf(chunk, sizeof(chunk), "data: {\"error\":{\"message\":\"%s\",\"type\":\"server_error\"}}\n\n", problem);
+        send_chunk(&r, chunk, (size_t)len);
     }
     fprintf(stderr, "[muse_server] prompt %u tokens, %d of them known, read in %.1f s; %u written in %.1f s; %s\n", n_prompt,
-            same > 0 ? same : 0, read - start, n_new, seconds() - read, r.gone ? "the client is gone" : why ? why : "failed");
+            same > 0 ? same : 0, read - start, n_new, seconds() - read, r.gone ? "the client is gone" : why ? why : problem);
     sb_free(&r.reasoning);
     sb_free(&r.answer);
     sb_free(&r.calls);

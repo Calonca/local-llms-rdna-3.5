@@ -26,11 +26,12 @@ It listens on `http://127.0.0.1:9932/v1` and understands the requests of the Ope
 - The reasoning comes separately from the answer, in `reasoning_content`. `reasoning_effort` can be `low` (default), `medium`, `high` or `xhigh`.
 - It uses `max_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed` and `stop` of a request. It refuses pictures and JSON formats.
 - The model can call tools: `tools`, `tool_calls` and messages with the role `tool` work as in the OpenAI API. `tool_choice` can be `auto` or `none`. A call is sent when it is complete. Until then, a stream gets a comment every few seconds. If `max_tokens` ends the answer in the middle of a call, that call is not sent.
+- A long prompt takes time: 20000 tokens can take 3 minutes before the first text comes. Until then, a stream gets comments, so the connection is not silent. A program that waits only for text may need a longer time limit.
 - It answers one request at a time. Others wait. When a client closes the connection, the server stops writing for it.
 - The start of a conversation that it has already read is not read again. After an answer of more than about 2000 tokens it can have to read everything again.
 - Only programs on the same computer can use it, and only web pages that come from it.
 
-A conversation has room for 32768 tokens, `--ctx` changes that up to 131072. Every 2048 tokens take 14.5 MB more. The largest context needs 0.7 GB more than the default one. Results were compared with a second calculation up to 4400 tokens only. `build/muse_server` without a model lists all options.
+A conversation has room for 32768 tokens, `--ctx` changes that up to 131072. Every 2048 tokens take 14.5 MB more. The largest context needs 0.7 GB more than the default one. Results were compared with a second calculation up to 4400 tokens only. With a text of 20000 tokens, two questions about its beginning were answered correctly. `build/muse_server` without a model lists all options.
 
 `make test-server` tests the server with a stand-in for the engine, so without a graphics card and a model file.
 

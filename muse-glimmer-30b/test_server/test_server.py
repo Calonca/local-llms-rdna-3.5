@@ -241,6 +241,26 @@ def test_who_may_ask():
     check("a program gets no header for pages", "Allow-Origin" not in ask()[1])
 
 
+def test_stop():
+    """A client whose request is cut off by the end of the server is told so"""
+    for name, content in (("reads", "x" * 100000), ("writes", "SAY([user]" + "[wait]" * 400 + "[end])SAY")):
+        for streaming in (False, True):
+            server = subprocess.Popen([sys.argv[1], "--port", str(PORT + 1), "--ctx", "131072", "made-up"], stderr=subprocess.PIPE, text=True)
+            while "http://" not in server.stderr.readline():
+                pass
+            body = json.dumps({"messages": [{"role": "user", "content": content}], "stream": streaming}).encode()
+            with socket.create_connection(("127.0.0.1", PORT + 1), 15) as s:
+                s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+                time.sleep(0.5)
+                server.terminate()
+                answer = b""
+                while chunk := s.recv(65536):
+                    answer += chunk
+            log = server.communicate(timeout=10)[1]
+            check(f"stopped while it {name}, {'streaming' if streaming else 'not streaming'}", server.returncode == 0 and b"the server is stopping" in answer
+                  and (b" 200 " if streaming else b" 503 ") in answer.split(b"\r\n")[0] and "ERROR" not in log, answer[-300:])
+
+
 def main():
     log = open("build/test_server.log", "w+")
     server = subprocess.Popen([sys.argv[1], "--port", str(PORT), "--ctx", "131072", "made-up"], stderr=log)
@@ -259,6 +279,7 @@ def main():
     finally:
         server.terminate()
         code = server.wait(10)
+    test_stop()
     log.seek(0)
     text = log.read()
     check("the server ends cleanly, without a memory error or a leak", code == 0 and "ERROR" not in text and "runtime error" not in text, text[-600:])
