@@ -1,7 +1,9 @@
-/* Runs the kernels on the graphics card with made-up inputs and compares the results with the same
- * calculation on the CPU. Needs no model file.
- *   test_kernels [kernels.hsaco] */
+/* Runs the kernels on the graphics card and compares the results with the same calculation on the
+ * CPU. The inputs and the matrices are made up, so it needs no model file. With --model, the
+ * matrices come from that file instead: at most 1000 rows of one matrix per format.
+ *   test_kernels [--hsaco kernels.hsaco] [--model file.gguf] */
 #include "hsa_rt.h"
+#include "muse_gguf.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -72,6 +74,7 @@ static double q8_error(const int8_t *q, double scale, const double *want, int gr
         if (!(e <= mx)) mx = e;
         if (fabs(want[i]) > big) big = fabs(want[i]);
     }
+    if (big == 0) return scale == 0 ? 0 : INFINITY;
     return fabs(scale * 127 / big - 1) < 1e-3 ? mx : INFINITY; /* the scale must fit the largest value */
 }
 
@@ -214,8 +217,94 @@ static void test_keys_values(int swa) {
     free(want);
 }
 
+/* skips: the kernel for the feed-forward part uses gate_thresh */
+static const struct { uint32_t type; const char *name; int skips; } formats[] = {
+    { MUSE_T_IQ2_XXS, "iq2xxs", 1 }, { MUSE_T_IQ2_S, "iq2s", 1 }, { MUSE_T_IQ3_XXS, "iq3xxs", 1 },
+    { MUSE_T_IQ3_S, "iq3s", 1 }, { MUSE_T_Q4_K, "q4k", 0 }, { MUSE_T_Q3_K, "q3k", 0 } };
+
+/* Any bits are valid weights, except in the 16-bit float scales: make those 2^-7 to 2^-5, + or - */
+static void random_matrix(uint32_t type, uint8_t *w, size_t bytes) {
+    for (size_t i = 0; i < bytes; i++) w[i] = (uint8_t)(int)(rnd() * 128);
+    size_t block = muse_ggml_block_bytes(type);
+    for (uint8_t *b = w; b < w + bytes; b += block) {
+        uint16_t *h = (uint16_t *)(type == MUSE_T_Q3_K ? b + 108 : b);
+        for (int i = 0; i < (type == MUSE_T_Q4_K ? 2 : 1); i++) h[i] = (uint16_t)((h[i] & 0x87FF) + 0x2000);
+    }
+}
+
+/* Row of a matrix times the inputs */
+static double dot(uint32_t type, const uint8_t *row, const act64 *x, uint32_t k, float *tmp) {
+    double sum = 0;
+    muse_dequant_row(type, row, tmp, k);
+    for (uint32_t g = 0; g < k / 64; g++) {
+        double part = 0;
+        for (int i = 0; i < 64; i++) part += (double)tmp[g * 64 + i] * x[g].q[i];
+        sum += part * x[g].scale;
+    }
+    return sum;
+}
+
+static void test_matrix(int f, muse_gguf *model) {
+    uint32_t type = formats[f].type, N = 1000, K = 6656;
+    const muse_gguf_tensor *t = NULL;
+    for (uint32_t i = 0; model && i < model->n_tensors; i++) {
+        const muse_gguf_tensor *c = &model->tensors[i];
+        if (c->type == type && strncmp(c->name, "blk.", 4) == 0 && (!t || c->nbytes > t->nbytes)) t = c;
+    }
+    if (model && !t) { printf("%-28s not in this file\n", formats[f].name); return; }
+    if (t) { K = (uint32_t)t->dims[0]; if (t->dims[1] < N) N = (uint32_t)t->dims[1]; }
+
+    size_t row = muse_ggml_row_bytes(type, K);
+    uint8_t *W = gpu_alloc(N * row);
+    if (t) {
+        uint8_t *all = malloc(t->nbytes);
+        if (!all || muse_gguf_read_tensor(model, t, all) != 0) { fprintf(stderr, "cannot read %s\n", t->name); exit(1); }
+        memcpy(W, all, N * row);
+        free(all);
+    } else {
+        random_matrix(type, W, N * row);
+    }
+    act64 *X = gpu_alloc(K / 64 * sizeof(act64)), *Yq = gpu_alloc((N / 2 + 63) / 64 * sizeof(act64));
+    for (uint32_t g = 0; g < K / 64; g++) {
+        X[g].scale = 0.01f * (1.5f + rnd());
+        for (int i = 0; i < 64; i++) X[g].q[i] = (int8_t)(rnd() * 127);
+    }
+    float *Y = gpu_alloc(N * sizeof(float)), *tmp = malloc(K * sizeof(float));
+    double *want = malloc(N * sizeof(double));
+    for (uint32_t i = 0; i < N; i++) want[i] = dot(type, W + i * row, X, K, tmp);
+
+    char name[64];
+    snprintf(name, sizeof(name), "dense_gemv_%s", formats[f].name);
+    struct { void *W, *X, *Y; uint32_t N, K; float thresh; } a = { W, X, Y, N, K, 0 };
+    run(name, (N + 7) / 8, 1, 256, &a, sizeof(a));
+    check_floats(name, Y, want, N, 1e-4);
+
+    /* the first half of the rows as gate, the second half as up. The last group is not full. */
+    uint32_t half = N / 2, groups = (half + 63) / 64;
+    double *mid = calloc(groups * 64, sizeof(double));
+    for (int skip = 0; skip <= formats[f].skips; skip++) {
+        float thresh = skip ? 0.1f : 0;
+        for (uint32_t i = 0; i < half; i++) {
+            double gate = want[i] / (1 + exp(-want[i]));
+            mid[i] = fabs(gate) >= thresh ? gate * want[half + i] : 0;
+        }
+        snprintf(name, sizeof(name), "ffn_gu_silu_q8_%s", formats[f].name);
+        struct { void *gate, *up, *X, *Y; uint32_t N, K; float thresh; } b = { W, W + half * row, X, Yq, half, K, thresh };
+        run(name, groups, 1, 256, &b, sizeof(b));
+        check_act64(skip ? "  skipping small gates" : name, Yq, mid, groups * 64);
+    }
+    drm_rt_free(&rt, W); drm_rt_free(&rt, X); drm_rt_free(&rt, Y); drm_rt_free(&rt, Yq);
+    free(tmp); free(want); free(mid);
+}
+
 int main(int argc, char **argv) {
-    const char *hsaco = argc > 1 ? argv[1] : "build/muse_kernels.hsaco";
+    const char *hsaco = "build/muse_kernels.hsaco", *path = NULL;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--hsaco")) hsaco = argv[i + 1];
+        else if (!strcmp(argv[i], "--model")) path = argv[i + 1];
+    }
+    muse_gguf model;
+    if (path && muse_gguf_open(&model, path) != 0) return 1;
     if (drm_rt_init(&rt) != 0 || drm_rt_load_hsaco(&rt, hsaco) <= 0) {
         fprintf(stderr, "no graphics device or kernels\n");
         return 1;
@@ -224,6 +313,8 @@ int main(int argc, char **argv) {
     test_norms();
     test_keys_values(1);
     test_keys_values(0);
+    for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) test_matrix((int)f, path ? &model : NULL);
+    if (path) muse_gguf_close(&model);
     drm_rt_shutdown(&rt);
     if (bad) printf("%d WRONG\n", bad);
     else     printf("all correct\n");
