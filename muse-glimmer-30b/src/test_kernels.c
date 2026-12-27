@@ -36,16 +36,20 @@ static float *gpu_random(size_t n, float mid, float range) {
     return p;
 }
 
-/* Run one kernel and wait for it. gx and gy count groups of wx work items. */
-static void run(const char *name, uint32_t gx, uint32_t gy, uint16_t wx, const void *args, size_t size) {
+/* Run one kernel and wait for it. gx, gy and gz count groups of wx work items. */
+static void run3(const char *name, uint32_t gx, uint32_t gy, uint32_t gz, uint16_t wx, const void *args, size_t size) {
     int k = hsa_rt_find_kernel(&rt, name);
     if (k < 0) exit(1);
     if (rt.kernels[k].prv_sz) { /* the GPU start-up sets up no scratch memory: never run these */
         fprintf(stderr, "%s needs scratch memory\n", name);
         exit(1);
     }
-    drm_rt_dispatch(&rt, k, gx * wx, gy, 1, wx, 1, 1, 0, args, size, true);
+    drm_rt_dispatch(&rt, k, gx * wx, gy, gz, wx, 1, 1, 0, args, size, true);
     drm_rt_sync(&rt);
+}
+
+static void run(const char *name, uint32_t gx, uint32_t gy, uint16_t wx, const void *args, size_t size) {
+    run3(name, gx, gy, 1, wx, args, size);
 }
 
 static void report(const char *name, double err, double limit, const char *unit) {
@@ -192,9 +196,10 @@ static double kv_error(const uint8_t *layer, size_t data, size_t scales, size_t 
     return mx;
 }
 
+enum { PAGE_LAYER = 1114112, RING_LAYER = 2228224 }; /* bytes per layer, as in kernels/common.cl */
+
 /* Writes three tokens in the second layer, across the end of the ring (swa) or of a page */
 static void test_keys_values(int swa) {
-    enum { PAGE_LAYER = 1114112, RING_LAYER = 2228224 }; /* bytes per layer, as in kernels/common.cl */
     float *Q = gpu_random(B * 32 * 128, 0, 2), *K = gpu_random(B * 2 * 128, 0, 2), *V = gpu_random(B * 2 * 128, 0, 2);
     float *wq = gpu_random(128, 1, 0.5f), *wk = gpu_random(128, 1, 0.5f);
     uint8_t *ring = gpu_alloc(2 * RING_LAYER), *page[2] = { gpu_alloc(2 * PAGE_LAYER), gpu_alloc(2 * PAGE_LAYER) };
@@ -226,6 +231,125 @@ static void test_keys_values(int swa) {
     drm_rt_free(&rt, Q); drm_rt_free(&rt, K); drm_rt_free(&rt, V); drm_rt_free(&rt, wq); drm_rt_free(&rt, wk);
     drm_rt_free(&rt, ring); drm_rt_free(&rt, page[0]); drm_rt_free(&rt, page[1]); drm_rt_free(&rt, pages);
     free(want);
+}
+
+/* Stored keys and values with made-up contents. One key in 32 resembles all queries of its head and
+ * gets most of the weight. So do the keys next to the borders: a kernel that reads one key too many
+ * or too few gives a clearly different result. */
+enum { PAGES = 5 };
+typedef struct { uint8_t *ring, *page[PAGES]; uint64_t *pages; float like[2][128]; } kv_store;
+
+static uint8_t *kv_rows(const kv_store *s, int swa, uint32_t pos, size_t *k_scale, size_t *v_data, size_t *v_scale) {
+    *k_scale = swa ? 2097152 : 1048576; *v_data = swa ? 1048576 : 524288; *v_scale = swa ? 2162688 : 1081344;
+    return swa ? s->ring + RING_LAYER : s->page[pos / 2048] + PAGE_LAYER; /* the second layer */
+}
+
+static void fill_kv(kv_store *s, int swa, uint32_t pos, int important) {
+    size_t ks, vd, vs;
+    uint8_t *layer = kv_rows(s, swa, pos, &ks, &vd, &vs);
+    for (uint32_t h = 0; h < 2; h++) {
+        size_t row = (pos % (swa ? 4096 : 2048)) * 2 + h;
+        for (int i = 0; i < 128; i++) {
+            float k = (important ? 0.5f * s->like[h][i] : 0) + rnd();
+            ((int8_t *)layer)[row * 128 + i] = (int8_t)(k * 40);
+            ((int8_t *)layer)[vd + row * 128 + i] = (int8_t)(rnd() * 127);
+        }
+        for (int g = 0; g < 4; g++) { /* scales from 2^-6 to 2^-5 */
+            ((uint16_t *)(layer + ks))[row * 4 + g] = (uint16_t)(0x2400 + (int)((rnd() + 1) * 511));
+            ((uint16_t *)(layer + vs))[row * 4 + g] = (uint16_t)(0x2400 + (int)((rnd() + 1) * 511));
+        }
+    }
+}
+
+/* What one head of one token should give */
+static void attention_cpu(double *out, const kv_store *s, int swa, uint32_t pos, uint32_t h, const float *q, const float *gate) {
+    double best = -INFINITY, total = 0, sum[128] = { 0 };
+    for (uint32_t p = swa && pos >= 2047 ? pos - 2047 : 0; p <= pos; p++) {
+        size_t ks, vd, vs, row = (p % (swa ? 4096 : 2048)) * 2 + h / 16;
+        const uint8_t *layer = kv_rows(s, swa, p, &ks, &vd, &vs);
+        const int8_t *k = (const int8_t *)layer + row * 128, *v = (const int8_t *)layer + vd + row * 128;
+        double score = 0;
+        for (int g = 0; g < 4; g++) {
+            double part = 0;
+            for (int i = g * 32; i < g * 32 + 32; i++) part += (double)q[i] * k[i];
+            score += part * half_to_double(((const uint16_t *)(layer + ks))[row * 4 + g]);
+        }
+        score /= sqrt(128);
+        if (score > best) {
+            double down = exp(best - score);
+            total *= down;
+            for (int i = 0; i < 128; i++) sum[i] *= down;
+            best = score;
+        }
+        double w = exp(score - best);
+        total += w;
+        for (int i = 0; i < 128; i++) sum[i] += w * v[i] * half_to_double(((const uint16_t *)(layer + vs))[row * 4 + i / 32]);
+    }
+    for (int i = 0; i < 128; i++) out[i] = sum[i] / total / (1 + exp(-(double)gate[i]));
+}
+
+/* The kernels for `tokens` tokens from position pos0 on */
+static void test_attention(int swa, uint32_t pos0, uint32_t tokens) {
+    size_t heads = tokens * 32;
+    kv_store s = { .ring = gpu_alloc(2 * RING_LAYER), .pages = gpu_alloc(PAGES * sizeof(uint64_t)) };
+    for (int i = 0; i < 256; i++) s.like[i / 128][i % 128] = 1.5f * rnd();
+    for (int p = 0; p < PAGES; p++) s.pages[p] = (uint64_t)(uintptr_t)(s.page[p] = gpu_alloc(2 * PAGE_LAYER));
+    uint32_t end = pos0 + tokens, rows = swa ? 4096 : PAGES * 2048;
+    for (uint32_t p = 0; p < rows; p++) fill_kv(&s, swa, p, rnd() > 0.94f || p % 2048 == 0 || p % 2048 == 2047);
+    for (uint32_t p = pos0; p <= end && p < (swa ? UINT32_MAX : rows); p++) {
+        fill_kv(&s, swa, p, 1);
+        if (swa && p >= 2048) fill_kv(&s, swa, p - 2048, 1); /* the last one outside the window of p */
+    }
+
+    float *Q = gpu_random(heads * 128, 0, 1), *gate = gpu_random(heads * 128, 0, 4);
+    for (size_t i = 0; i < heads * 128; i++) Q[i] += s.like[i / 2048 % 2][i % 128];
+    act64 *out = gpu_alloc((heads + 32) * 2 * sizeof(act64));
+    double *want = malloc(heads * 128 * sizeof(double));
+    #pragma omp parallel for
+    for (size_t h = 0; h < heads; h++)
+        attention_cpu(want + h * 128, &s, swa, pos0 + (uint32_t)h / 32, h % 32, Q + h * 128, gate + h * 128);
+
+    uint32_t keys = swa && end > 2048 ? 2048 : end, splits = (keys + 255) / 256;
+    const char *kind = swa ? "swa" : "global";
+    void *kv = swa ? (void *)s.ring : (void *)s.pages;
+    char name[64], label[80];
+    if (keys <= 256) {
+        snprintf(name, sizeof(name), "flash_attn_%s_gated_q8", kind);
+        struct { void *Q, *gate, *kv, *out; uint32_t layer, pos0, B; } a = { Q, gate, kv, out, 1, pos0, tokens };
+        run(name, 8, tokens, 128, &a, sizeof(a));
+    } else {
+        if (splits < 4) splits = 4;
+        if (splits > 32) splits = 32;
+        size_t parts = heads * splits;
+        float *sums = gpu_alloc(parts * 128 * sizeof(float)), *weights = gpu_alloc(parts * 2 * sizeof(float));
+        memset(sums, 0xFF, parts * 128 * sizeof(float)); /* NaN: parts without keys must not count */
+        memset(weights, 0xFF, parts * 2 * sizeof(float));
+        snprintf(name, sizeof(name), "flash_attn_%s_splitk", kind);
+        struct { void *Q, *kv, *sums, *weights; uint32_t layer, pos0, B, splits; } a = { Q, kv, sums, weights, 1, pos0, tokens, splits };
+        run3(name, 8, tokens, splits, 128, &a, sizeof(a));
+        struct { void *sums, *weights, *gate, *out; uint32_t B, splits; } r = { sums, weights, gate, out, tokens, splits };
+        run("flash_attn_splitk_reduce_gated_q8", 32, tokens, 32, &r, sizeof(r));
+        drm_rt_free(&rt, sums); drm_rt_free(&rt, weights);
+    }
+    snprintf(label, sizeof(label), "%s, %u at %u", name, tokens, pos0);
+    check_act64(label, out, want, heads * 128);
+    check_untouched((const float *)(out + heads * 2), 64 * sizeof(act64) / sizeof(float));
+
+    drm_rt_free(&rt, s.ring); drm_rt_free(&rt, s.pages); drm_rt_free(&rt, Q); drm_rt_free(&rt, gate); drm_rt_free(&rt, out);
+    for (int p = 0; p < PAGES; p++) drm_rt_free(&rt, s.page[p]);
+    free(want);
+}
+
+/* Start, first length with parts, the window of 2048, the end of the ring and of a page, and more
+ * than 32 parts of 256 keys */
+static void test_attentions(void) {
+    static const struct { uint32_t pos0, tokens; } cases[] = {
+        { 0, 1 }, { 0, 16 }, { 253, 3 }, { 256, 1 }, { 2046, 1 }, { 2047, 1 }, { 2048, 1 }, { 4094, 1 },
+        { 4095, 1 }, { 4096, 1 }, { 6144, 1 }, { 8300, 1 } };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        test_attention(1, cases[i].pos0, cases[i].tokens);
+        test_attention(0, cases[i].pos0, cases[i].tokens);
+    }
 }
 
 /* ffn: 1 if there is also a kernel for the feed-forward part, 2 if that one uses gate_thresh.
@@ -485,6 +609,7 @@ int main(int argc, char **argv) {
     test_norms();
     test_keys_values(1);
     test_keys_values(0);
+    test_attentions();
     test_repack();
     test_quant_f16();
     for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) test_matrix((int)f, path ? &model : NULL);

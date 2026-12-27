@@ -19,6 +19,7 @@ typedef float    float4_t __attribute__((ext_vector_type(4)));
 
 static inline uint32_t wg_x(void)  { return __builtin_amdgcn_workgroup_id_x(); }
 static inline uint32_t wg_y(void)  { return __builtin_amdgcn_workgroup_id_y(); }
+static inline uint32_t wg_z(void)  { return __builtin_amdgcn_workgroup_id_z(); }
 static inline uint32_t lid_x(void) { return __builtin_amdgcn_workitem_id_x(); }
 static inline void wg_barrier(void) {
     __asm__ __volatile__("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
@@ -42,6 +43,10 @@ static inline float fast_expf(float x) {
 
 static inline float fast_rsqrtf(float x) {
     return 1.0f / __builtin_elementwise_sqrt(x);
+}
+
+static inline float fast_sigmoid(float x) {
+    return 1.0f / (1.0f + fast_expf(-x));
 }
 
 static inline float fast_silu(float x) {
