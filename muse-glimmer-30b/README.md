@@ -1,6 +1,8 @@
 # Muse Glimmer 1.5 30B
 
-An engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. It arrives in small parts. So far there is a program that answers one prompt. A server and faster writing with a draft model are not here yet.
+An engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. `build/muse_run` answers one prompt. A server and faster writing with a draft model are not here yet.
+
+The model file is `Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf` (10.7 GB) from [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF). It needs about 10 GB of free memory to run. On a Radeon 890M, a token takes about 112 ms, which is about 9 tokens per second.
 
 `make` also compiles the kernels, so it needs `clang`, `ld.lld` and `llvm-readelf`.
 
