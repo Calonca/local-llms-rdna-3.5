@@ -17,7 +17,7 @@ __kernel void embed_rms_norm_q8(
     if (t >= B) return;
     uint32_t lid = lid_x(), wave = lid >> 5, lane = lid & 31u;
 
-    __local float l_sum[8];
+    __local float l_sum[8], l_sum2[8]; /* two arrays: a slow wave may still read the first sum */
     __local float l_buf[8192];
 
     const __global float *src = raw_embd + (uint64_t)t * D;
@@ -45,9 +45,9 @@ __kernel void embed_rms_norm_q8(
         s1 += v * v;
     }
     s1 = wave32_sum(s1);
-    if (lane == 0u) l_sum[wave] = s1;
+    if (lane == 0u) l_sum2[wave] = s1;
     wg_barrier();
-    float tot1 = l_sum[0] + l_sum[1] + l_sum[2] + l_sum[3] + l_sum[4] + l_sum[5] + l_sum[6] + l_sum[7];
+    float tot1 = l_sum2[0] + l_sum2[1] + l_sum2[2] + l_sum2[3] + l_sum2[4] + l_sum2[5] + l_sum2[6] + l_sum2[7];
     float inv1 = fast_rsqrtf(tot1 / (float)D + rms_eps);
 
     for (uint32_t i = lid; i < D; i += 256u) {
@@ -86,7 +86,7 @@ __kernel void post_norm_add_pre_norm_q8(
     if (t >= B) return;
     uint32_t lid = lid_x(), wave = lid >> 5, lane = lid & 31u;
 
-    __local float l_sum[8];
+    __local float l_sum[8], l_sum2[8]; /* two arrays: a slow wave may still read the first sum */
     __local float l_buf[8192];
 
     const __global float *cp = cur + (uint64_t)t * D;
@@ -115,9 +115,9 @@ __kernel void post_norm_add_pre_norm_q8(
         s1 += r * r;
     }
     s1 = wave32_sum(s1);
-    if (lane == 0u) l_sum[wave] = s1;
+    if (lane == 0u) l_sum2[wave] = s1;
     wg_barrier();
-    float tot1 = l_sum[0] + l_sum[1] + l_sum[2] + l_sum[3] + l_sum[4] + l_sum[5] + l_sum[6] + l_sum[7];
+    float tot1 = l_sum2[0] + l_sum2[1] + l_sum2[2] + l_sum2[3] + l_sum2[4] + l_sum2[5] + l_sum2[6] + l_sum2[7];
     float inv1 = fast_rsqrtf(tot1 / (float)D + pre_eps);
 
     for (uint32_t i = lid; i < D; i += 256u) {
