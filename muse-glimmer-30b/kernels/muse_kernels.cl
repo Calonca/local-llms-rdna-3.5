@@ -8,3 +8,4 @@
 #include "more_types.cl"
 #include "gemm_wmma128.cl"
 #include "gemm_wmma256.cl"
+#include "ffn_wmma256.cl"

@@ -50,19 +50,23 @@ static void run(const char *name, uint32_t gx, uint32_t gy, uint16_t wx, const v
 
 static void report(const char *name, double err, double limit, const char *unit) {
     int ok = err <= limit; /* false for NaN */
-    printf("%-36s %-22s %.1e  %s\n", name, unit, err, ok ? "ok" : "WRONG");
+    printf("%-41s %-22s %.1e  %s\n", name, unit, err, ok ? "ok" : "WRONG");
     if (!ok) bad++;
 }
 
 /* Largest difference, relative to the typical size of the values */
-static void check_floats(const char *name, const float *got, const double *want, size_t n, double limit) {
+static double floats_error(const float *got, const double *want, size_t n) {
     double mx = 0, sq = 0;
     for (size_t i = 0; i < n; i++) {
         double e = fabs(got[i] - want[i]);
         if (!(e <= mx)) mx = e;
         sq += want[i] * want[i];
     }
-    report(name, mx / sqrt(sq / (double)n), limit, "error / rms");
+    return mx / sqrt(sq / (double)n);
+}
+
+static void check_floats(const char *name, const float *got, const double *want, size_t n, double limit) {
+    report(name, floats_error(got, want, n), limit, "error / rms");
 }
 
 /* A kernel must not write behind its output */
@@ -302,6 +306,60 @@ static void test_repack(void) {
     drm_rt_free(&rt, X); drm_rt_free(&rt, w.q); drm_rt_free(&rt, w.scale);
 }
 
+static void test_quant_f16(void) {
+    enum { TOKENS = 97 };
+    uint16_t *in = gpu_alloc(D * TOKENS * sizeof(uint16_t));
+    for (int i = 0; i < D * TOKENS; i++) in[i] = (uint16_t)(0x3000 + (int)((rnd() + 1) * 0xBFF)) ^ (rnd() < 0 ? 0x8000 : 0);
+    int8_t *q = gpu_alloc(D * TOKENS);
+    float *scale = gpu_alloc(D / 256 * TOKENS * sizeof(float));
+    struct { void *in, *q, *scale; uint32_t K, B; } a = { in, q, scale, D, TOKENS };
+    run("quant_f16_to_q8_256", D / 256, TOKENS, 64, &a, sizeof(a));
+    double mx = 0, want[256];
+    int8_t got[256];
+    for (int t = 0; t < TOKENS; t++) {
+        for (int g = 0; g < D / 256; g++) {
+            for (int i = 0; i < 256; i++) {
+                want[i] = muse_fp16_to_f32(in[t * D + g * 256 + i]);
+                got[i] = q[((g * 16 + i / 16) * TOKENS + t) * 16 + i % 16];
+            }
+            double e = q8_error(got, scale[g * TOKENS + t], want, 256);
+            if (!(e <= mx)) mx = e;
+        }
+    }
+    report("quant_f16_to_q8_256", mx, 0.51, "error in 8-bit steps");
+    drm_rt_free(&rt, in); drm_rt_free(&rt, q); drm_rt_free(&rt, scale);
+}
+
+/* The feed-forward part for 200 tokens. The first half of the rows is the gate, the second half up. */
+static void test_ffn_wide(int f, const uint8_t *W, uint32_t N, uint32_t K, const act64 *X, const double *dots) {
+    enum { TOKENS = 200 };
+    uint32_t half = N / 2;
+    uint16_t *Y = gpu_alloc((TOKENS + 1) * half * sizeof(uint16_t));
+    wide_inputs x = to_wide(X, K, TOKENS);
+    char name[64];
+    snprintf(name, sizeof(name), "dense_wmma256_s256_ffn_gu_%s", formats[f].name);
+    struct { const void *Wg, *Wu, *q, *scale; void *Y; uint32_t N, K, B; }
+        a = { W, W + half * muse_ggml_row_bytes(formats[f].type, K), x.q, x.scale, Y, half, K, TOKENS };
+    run(name, (half + 15) / 16, 1, 256, &a, sizeof(a));
+    double mx = 0;
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        double want[100], sq = 0;
+        for (uint32_t r = 0; r < half; r++) {
+            double gate = dots[t * N + r];
+            want[r] = gate / (1 + exp(-gate)) * dots[t * N + half + r];
+            want[r] = fmax(-65504, fmin(65504, want[r]));
+            sq += want[r] * want[r];
+        }
+        for (uint32_t r = 0; r < half; r++) {
+            double e = fabs(muse_fp16_to_f32(Y[t * half + r]) - want[r]) / (fabs(want[r]) + 0.01 * sqrt(sq / half));
+            if (!(e <= mx)) mx = e;
+        }
+    }
+    report(name, mx, 6e-4, "error / value"); /* rounding to 16 bits: up to 4.9e-4 */
+    for (uint32_t r = 0; r < half; r++) if (Y[TOKENS * half + r]) { report("  behind the output", 1, 0, "changed"); break; }
+    drm_rt_free(&rt, Y); drm_rt_free(&rt, x.q); drm_rt_free(&rt, x.scale);
+}
+
 /* The kernels for many tokens, on the first rows of a matrix. The last groups of rows and of tokens
  * are not full. */
 static void test_many(int f, const uint8_t *W, uint32_t N, uint32_t K, int wide) {
@@ -315,7 +373,10 @@ static void test_many(int f, const uint8_t *W, uint32_t N, uint32_t K, int wide)
     float *Y = gpu_alloc((MAXB * N + extra) * sizeof(float));
     double *want = malloc(MAXB * N * sizeof(double));
     random_inputs(X, MAXB * (K / 64));
-    for (uint32_t g = 0; wide && g < MAXB * (K / 64); g++) X[g].scale = X[g & ~3u].scale;
+    for (uint32_t g = 0; wide && g < MAXB * (K / 64); g++) {
+        if (g % 4) X[g].scale = X[g - 1].scale;
+        else if (g < K / 64) X[g].scale *= 100; /* token 0 gives large results */
+    }
     #pragma omp parallel for
     for (uint32_t r = 0; r < N; r++) {
         float *w = malloc(K * sizeof(float));
@@ -339,9 +400,15 @@ static void test_many(int f, const uint8_t *W, uint32_t N, uint32_t K, int wide)
             struct { const void *W, *X; void *Y; uint32_t N, K, B; } a = { W, X, Y, N, K, tokens };
             run(name, groups, 1, 256, &a, sizeof(a));
         }
-        check_floats(label, Y, want, tokens * N, 1e-4);
+        double mx = 0;
+        for (uint32_t t = 0; t < tokens; t++) {
+            double e = floats_error(Y + t * N, want + t * N, N);
+            if (!(e <= mx)) mx = e;
+        }
+        report(label, mx, 1e-4, "error / rms");
         check_untouched(Y + tokens * N, extra);
     }
+    if (wide && formats[f].ffn == 2) test_ffn_wide(f, W, N, K, X, want);
     drm_rt_free(&rt, X); drm_rt_free(&rt, Y);
     free(want);
 }
@@ -353,7 +420,7 @@ static void test_matrix(int f, muse_gguf *model) {
         const muse_gguf_tensor *c = &model->tensors[i];
         if (c->type == type && strncmp(c->name, "blk.", 4) == 0 && (!t || c->nbytes > t->nbytes)) t = c;
     }
-    if (model && !t) { printf("%-36s not in this file\n", formats[f].name); return; }
+    if (model && !t) { printf("%-41s not in this file\n", formats[f].name); return; }
     if (t) { K = (uint32_t)t->dims[0]; if (t->dims[1] < N) N = (uint32_t)t->dims[1]; }
 
     size_t row = muse_ggml_row_bytes(type, K);
@@ -417,6 +484,7 @@ int main(int argc, char **argv) {
     test_keys_values(1);
     test_keys_values(0);
     test_repack();
+    test_quant_f16();
     for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) test_matrix((int)f, path ? &model : NULL);
     if (path) muse_gguf_close(&model);
     drm_rt_shutdown(&rt);
