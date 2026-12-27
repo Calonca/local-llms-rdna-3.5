@@ -41,6 +41,7 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 | `src/muse_info.c` | prints the contents of a model file, or the tokens of a text |
 | `src/test_kernels.c` | compares the kernels with the CPU |
 | `kernels/gemv_decode.cl` | a matrix times the inputs of one token, for IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, Q4_K and Q3_K |
+| `kernels/more_types.cl` | the same for IQ2_XS, Q2_K, Q2_0, IQ1_S, IQ1_M, IQ4_XS and Q8_0 |
 | `kernels/common.cl` | layout of the stored keys and values, SiLU |
 | `kernels/norms.cl` | normalization, the residual sum, position rotation, storing keys and values |
 
