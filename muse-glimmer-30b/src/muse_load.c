@@ -9,13 +9,14 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-/* The weight formats that have kernels. ffn: also one for the feed-forward part. */
-static const struct { uint32_t type; const char *name; bool ffn; } formats[] = {
-    { MUSE_T_IQ2_XXS, "iq2xxs", true }, { MUSE_T_IQ2_S, "iq2s", true }, { MUSE_T_IQ3_XXS, "iq3xxs", true },
-    { MUSE_T_IQ3_S, "iq3s", true }, { MUSE_T_Q4_K, "q4k", true }, { MUSE_T_Q3_K, "q3k", true },
-    { MUSE_T_IQ2_XS, "iq2xs", false }, { MUSE_T_Q2_K, "q2k", false }, { MUSE_T_Q2_0, "q20", false },
-    { MUSE_T_IQ1_S, "iq1s", false }, { MUSE_T_IQ1_M, "iq1m", false }, { MUSE_T_IQ4_XS, "iq4xs", false },
-    { MUSE_T_Q8_0, "q80", false } };
+/* The weight formats that have kernels. ffn: also one for the feed-forward part. many: also for many
+ * tokens. */
+static const struct { uint32_t type; const char *name; bool ffn, many; } formats[] = {
+    { MUSE_T_IQ2_XXS, "iq2xxs", true, true }, { MUSE_T_IQ2_S, "iq2s", true, true }, { MUSE_T_IQ3_XXS, "iq3xxs", true, true },
+    { MUSE_T_IQ3_S, "iq3s", true, true }, { MUSE_T_Q4_K, "q4k", true, true }, { MUSE_T_Q3_K, "q3k", true, false },
+    { MUSE_T_IQ2_XS, "iq2xs", false, false }, { MUSE_T_Q2_K, "q2k", false, false }, { MUSE_T_Q2_0, "q20", false, false },
+    { MUSE_T_IQ1_S, "iq1s", false, false }, { MUSE_T_IQ1_M, "iq1m", false, false }, { MUSE_T_IQ4_XS, "iq4xs", false, false },
+    { MUSE_T_Q8_0, "q80", false, false } };
 
 static int find_kernel(muse_engine *e, const char *start, const char *format, bool *ok) {
     char name[64];
@@ -30,17 +31,28 @@ static int find_kernel(muse_engine *e, const char *start, const char *format, bo
 
 static bool find_kernels(muse_engine *e) {
     bool ok = true;
-    for (int t = 0; t < MUSE_N_TYPES; t++) e->k_one[t] = e->k_ffn_one[t] = -1;
+    for (int t = 0; t < MUSE_N_TYPES; t++) e->k_one[t] = e->k_ffn_one[t] = e->k_ffn_wide[t] = -1;
     for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
         uint32_t t = formats[i].type;
         e->k_one[t] = find_kernel(e, "dense_gemv_", formats[i].name, &ok);
         if (formats[i].ffn) e->k_ffn_one[t] = find_kernel(e, "ffn_gu_silu_q8_", formats[i].name, &ok);
+        if (!formats[i].many) continue;
+        static const struct { const char *name; uint32_t rows; } few[2][3] = {
+            { { "dense_check_b8_", 128 }, { "dense_check_b8_", 128 }, { "dense_check_b16_", 64 } },
+            { { "dense_gemv_b8_", 8 }, { "dense_wmma_v8_", 32 }, { "dense_wmma_v16_", 32 } } };
+        int q4k = t == MUSE_T_Q4_K; /* it has its own kernels for up to 16 tokens */
+        for (int j = 0; j < 3; j++) e->k_many[t][j] = (muse_many){ find_kernel(e, few[q4k][j].name, formats[i].name, &ok), few[q4k][j].rows };
+        e->k_many[t][3] = (muse_many){ find_kernel(e, "dense_wmma128_", formats[i].name, &ok), 64 };
+        e->k_many[t][4] = (muse_many){ find_kernel(e, "dense_wmma256_s256_", formats[i].name, &ok), 32 };
+        if (!q4k) e->k_ffn_wide[t] = find_kernel(e, "dense_wmma256_s256_ffn_gu_", formats[i].name, &ok);
     }
-    static const char *attention[ATTN_KINDS] = { "gated_q8", "splitk" };
+    static const char *attention[ATTN_KINDS] = { "gated_q8", "splitk", "splitk_b8", "prefill_wmma_q8" };
     for (int i = 0; i < ATTN_KINDS; i++) {
         e->k_window[i] = find_kernel(e, "flash_attn_swa_", attention[i], &ok);
         e->k_global[i] = find_kernel(e, "flash_attn_global_", attention[i], &ok);
     }
+    e->k_widen      = find_kernel(e, "repack_q8_64_to_256", "", &ok);
+    e->k_quant_wide = find_kernel(e, "quant_f16_to_q8_256", "", &ok);
     e->k_embed      = find_kernel(e, "embed_rms_norm_q8", "", &ok);
     e->k_store_kv   = find_kernel(e, "qk_norm_rope_kv_q8", "", &ok);
     e->k_join_parts = find_kernel(e, "flash_attn_splitk_reduce_gated_q8", "", &ok);
@@ -96,6 +108,7 @@ static bool load_mat(muse_engine *e, muse_mat *m, const char *name, uint32_t N, 
         fprintf(stderr, "[muse] %s: there is no kernel for the format %s\n", name, muse_ggml_type_name(t->type));
         return false;
     }
+    if (!e->k_many[t->type][0].rows) e->max_batch = 16; /* the one-token kernel takes long for many */
     *m = (muse_mat){ load(e, t, true), t->type, N, K };
     return m->w != NULL;
 }
@@ -153,20 +166,59 @@ int muse_reserve(muse_engine *e, uint32_t n) {
     return 0;
 }
 
+/* A buffer for values between the kernels. Its size is kept for sizes_fit. */
+static bool work(muse_engine *e, void *out, size_t bytes, bool cpu) {
+    void *p = cpu ? drm_rt_alloc_fine(&e->rt, bytes) : alloc(e, bytes);
+    memcpy(out, &p, sizeof(p));
+    if (p) e->work[e->n_work++] = (muse_work){ p, bytes };
+    return p != NULL;
+}
+
 static bool alloc_work(muse_engine *e) {
-    const size_t B = MUSE_MAX_BATCH, F = sizeof(float), D = e->D, ff = e->n_ff, q = e->q_dim, kv = e->kv_dim;
+    const size_t B = MUSE_MAX_BATCH, F = sizeof(float), D = e->D, ff = e->n_ff, q = e->q_dim, kv = e->kv_dim, P = 16 * 32 * MUSE_MAX_PARTS;
+    size_t wide = ff > q ? ff : q; /* the widest inputs of a matrix */
+    if (D > wide) wide = D;
     e->max_pages = (e->max_ctx + MUSE_PAGE - 1) / MUSE_PAGE;
-    return (e->ring = alloc(e, (size_t)e->n_window * MUSE_RING_LAYER)) &&
-           (e->pages = drm_rt_alloc_fine(&e->rt, e->max_pages * sizeof(uint64_t))) &&
-           (e->embd = drm_rt_alloc_fine(&e->rt, B * D * F)) &&
-           (e->res = alloc(e, B * D * F)) && (e->cur = alloc(e, B * D * F)) &&
-           (e->x = alloc(e, B * D / 64 * sizeof(muse_act))) && (e->attn = alloc(e, B * q / 64 * sizeof(muse_act))) &&
-           (e->mid = alloc(e, B * ff / 64 * sizeof(muse_act))) &&
-           (e->Q = alloc(e, B * q * F)) && (e->gate = alloc(e, B * q * F)) &&
-           (e->K = alloc(e, B * kv * F)) && (e->V = alloc(e, B * kv * F)) &&
-           (e->ffn_gate = alloc(e, B * ff * F)) && (e->ffn_up = alloc(e, B * ff * F)) &&
-           (e->part_o = alloc(e, 16 * 32 * MUSE_MAX_PARTS * 128 * F)) &&
-           (e->part_ml = alloc(e, 16 * 32 * MUSE_MAX_PARTS * 2 * F)) && (e->out = drm_rt_alloc_fine(&e->rt, D * F)) && muse_reserve(e, 1) == 0;
+    return work(e, &e->ring, (size_t)e->n_window * MUSE_RING_LAYER, false) && work(e, &e->pages, e->max_pages * sizeof(uint64_t), true) &&
+           work(e, &e->embd, B * D * F, true) && work(e, &e->res, B * D * F, false) && work(e, &e->cur, B * D * F, false) &&
+           work(e, &e->x, B * D / 64 * sizeof(muse_act), false) && work(e, &e->attn, B * q / 64 * sizeof(muse_act), false) &&
+           work(e, &e->mid, B * ff / 64 * sizeof(muse_act), false) &&
+           work(e, &e->Q, B * q * F, false) && work(e, &e->gate, B * q * F, false) &&
+           work(e, &e->K, B * kv * F, false) && work(e, &e->V, B * kv * F, false) &&
+           work(e, &e->ffn_gate, B * ff * F, false) && work(e, &e->ffn_up, B * ff * F, false) &&
+           work(e, &e->wide_q, B * wide, false) && work(e, &e->wide_scale, B * wide / 256 * F, false) &&
+           work(e, &e->part_o, P * 128 * F, false) && work(e, &e->part_ml, P * 2 * F, false) &&
+           work(e, &e->out, D * F, true) && muse_reserve(e, 1) == 0;
+}
+
+static bool fits(const muse_engine *e, const void *p, size_t bytes) {
+    for (int i = 0; i < e->n_work; i++) if (e->work[i].p == p) return bytes <= e->work[i].bytes;
+    return false;
+}
+
+/* A kernel that writes behind a buffer damages others, and can stop the graphics card. So this goes
+ * through the matrices as they were loaded, and compares what the kernels touch for the largest
+ * number of tokens with the size of the buffers. */
+static bool sizes_fit(const muse_engine *e) {
+    const size_t B = e->max_batch, F = sizeof(float);
+    bool ok = fits(e, e->ring, (size_t)e->n_window * MUSE_RING_LAYER) && fits(e, e->pages, (size_t)e->max_pages * sizeof(uint64_t)) &&
+              fits(e, e->part_o, (size_t)16 * 32 * MUSE_MAX_PARTS * 128 * F) && fits(e, e->part_ml, (size_t)16 * 32 * MUSE_MAX_PARTS * 2 * F) &&
+              fits(e, e->embd, B * e->D * F) && fits(e, e->res, B * e->D * F) && fits(e, e->out, e->D * F);
+    for (uint32_t il = 0; il < e->gguf.n_layer && ok; il++) {
+        const muse_layer *L = &e->layers[il];
+        const struct { const muse_mat *m; const muse_act *in; const float *out; } uses[] = {
+            { &L->q, e->x, e->Q }, { &L->k, e->x, e->K }, { &L->v, e->x, e->V }, { &L->gate, e->x, e->gate },
+            { &L->attn_out, e->attn, e->cur }, { &L->ffn_gate, e->x, e->ffn_gate }, { &L->ffn_up, e->x, e->ffn_up },
+            { &L->ffn_down, e->mid, e->cur } };
+        for (size_t i = 0; i < sizeof(uses) / sizeof(uses[0]); i++) {
+            const size_t N = uses[i].m->N, K = uses[i].m->K;
+            ok = ok && K % 256 == 0 && fits(e, uses[i].in, B * K / 64 * sizeof(muse_act)) && fits(e, uses[i].out, B * N * F) &&
+                 fits(e, e->wide_q, B * K) && fits(e, e->wide_scale, B * K / 256 * F);
+        }
+        ok = ok && L->slot < (L->window ? e->n_window : e->n_global);
+    }
+    if (!ok) fprintf(stderr, "[muse] the buffers are too small for this model\n");
+    return ok;
 }
 
 static bool load_all(muse_engine *e, const muse_load_opts *opts) {
@@ -177,6 +229,8 @@ static bool load_all(muse_engine *e, const muse_load_opts *opts) {
     e->q_dim = g->n_head * g->head_dim;
     e->kv_dim = g->n_head_kv * g->head_dim;
     e->max_ctx = opts->max_ctx ? opts->max_ctx : 131072;
+    e->max_batch = MUSE_MAX_BATCH;
+    if (!(e->tokens = malloc(e->max_ctx * sizeof(int32_t)))) return false;
 
     if (!(e->t_embd = find_tensor(e, "token_embd.weight", g->n_vocab, e->D)) ||
         !(e->t_output = find_tensor(e, "output.weight", g->n_vocab, e->D))) return false;
@@ -198,7 +252,7 @@ static bool load_all(muse_engine *e, const muse_load_opts *opts) {
     if (e->t_output->type == MUSE_T_IQ3_S && !(e->output = load(e, e->t_output, false))) return false;
     if (!load_norm(e, &e->output_norm, "output_norm.weight", e->D)) return false;
     for (uint32_t il = 0; il < g->n_layer; il++) if (!load_layer(e, il)) return false;
-    return alloc_work(e);
+    return alloc_work(e) && sizes_fit(e);
 }
 
 muse_engine *muse_engine_load(const muse_load_opts *opts) {
@@ -216,5 +270,6 @@ void muse_engine_free(muse_engine *e) {
     drm_rt_shutdown(&e->rt); /* also gives back all graphics memory */
     if (e->map) munmap((void *)e->map, e->gguf.file_size);
     muse_gguf_close(&e->gguf);
+    free(e->tokens);
     free(e);
 }

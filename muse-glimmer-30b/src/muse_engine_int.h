@@ -18,8 +18,11 @@ enum {
     MUSE_PAGE_LAYER = 1114112,
 };
 
-/* With at most 256 keys, and in parts with more */
-enum { ATTN_ONE, ATTN_PARTS, ATTN_KINDS };
+/* With at most 256 keys, in parts with more; the same for 2 to 16 tokens; for more tokens */
+enum { ATTN_ONE, ATTN_PARTS, ATTN_FEW, ATTN_MANY, ATTN_KINDS };
+
+/* A kernel for many tokens. A group does `rows` rows. rows = 0: there is none. */
+typedef struct { int k; uint32_t rows; } muse_many;
 
 /* 64 inputs of a matrix: act_q8_64 in ../common/kernel_common.cl */
 typedef struct { float scale, sum_x; int8_t q[64]; } muse_act;
@@ -36,6 +39,9 @@ typedef struct {
     uint32_t slot;   /* its place in the ring or in the pages */
 } muse_layer;
 
+/* A buffer and its size */
+typedef struct { const void *p; size_t bytes; } muse_work;
+
 struct muse_engine {
     hsa_ctx   rt;
     muse_gguf gguf;
@@ -44,6 +50,11 @@ struct muse_engine {
 
     /* Kernels for one token, by weight format; -1 if there is none */
     int k_one[MUSE_N_TYPES], k_ffn_one[MUSE_N_TYPES];
+    /* For 2 to 6, 7 or 8, 9 to 16, 17 to 96, and 97 to 256 tokens */
+    muse_many k_many[MUSE_N_TYPES][5];
+    int       k_ffn_wide[MUSE_N_TYPES]; /* the feed-forward part for 97 to 256 */
+    int       k_widen, k_quant_wide;
+    uint32_t  max_batch; /* 256, or 16 if a matrix has only the kernel for one token */
     /* Attention, for layers with a window and for the others */
     int k_window[ATTN_KINDS], k_global[ATTN_KINDS];
     int k_embed, k_store_kv, k_join_parts, k_add_norm, k_silu_mul;
@@ -68,16 +79,26 @@ struct muse_engine {
     muse_act *x, *attn, *mid;     /* 8-bit inputs: [D], [q_dim], [n_ff] */
     float    *Q, *K, *V, *gate;   /* [q_dim], [kv_dim], [kv_dim], [q_dim] */
     float    *ffn_gate, *ffn_up;  /* [n_ff] */
+    int8_t   *wide_q;             /* 8-bit inputs for more than 96 tokens: [q_dim] or [n_ff] */
+    float    *wide_scale;
     float    *part_o, *part_ml;   /* parts of the attention, for up to 16 tokens */
     float    *out;                /* [D], the last layer's output for one token, normalized. For the CPU too. */
+
+    muse_work work[24];
+    int       n_work;
+
+    /* The text so far */
+    int32_t  *tokens;
+    uint32_t  pos;    /* tokens with stored keys and values */
+    uint32_t  oldest; /* the first one that is still in the ring */
 };
 
 /* Makes room for the keys and values of n tokens. Returns -1, with a message, if that fails. */
 int muse_reserve(muse_engine *e, uint32_t n);
 
 /* Runs the model for n tokens, the first at position pos, and stores their keys and values. The ones
- * before pos must be stored already. want_out: also fill `out` and x for the last token. For now
- * n must be 1. Returns -1, with a message, if a token does not exist or memory runs out. */
+ * before pos must be stored already. want_out: also fill `out` and x for the last token.
+ * n is at most max_batch. Returns -1, with a message, if a token does not exist or memory runs out. */
 int muse_forward(muse_engine *e, const int32_t *tokens, uint32_t n, uint32_t pos, bool want_out);
 
 #endif /* MUSE_ENGINE_INT_H */
