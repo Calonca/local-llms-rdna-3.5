@@ -34,6 +34,13 @@ build/muse_info Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf "<|start|>user<|message|>He
 
 The test then writes a small made-up model to `build/`, with four layers and a small vocabulary, and runs the engine with it.
 
+`make test-cpu` runs the same kernels on the CPU, without a graphics card. It needs an x86-64 CPU, clang and Python, and takes a few minutes. The kernels are the real ones, turned into CPU code. It does two things that a run on the card cannot:
+
+- It checks every memory access. On the card, an access outside a buffer can go unnoticed or stop the whole card. Here it ends the test and names the line of the kernel.
+- It lets the parts of a kernel that run side by side (waves) run at different speeds, in three orders. So it finds a barrier that is missing inside a kernel. Two normalization kernels had such a mistake: a fast wave could overwrite a sum that a slow one was still reading. On the card this changed the result only once in several hundred runs. Here the test finds it every time.
+
+It cannot tell how long a kernel takes on the card, and it does not notice when a kernel starts before an earlier one has finished. The engine gets only a short test here, with a prompt of a few hundred tokens.
+
 Matrices in five formats have fast kernels for prompts: IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S and Q4_K. The engine also accepts matrices in Q3_K, IQ2_XS, Q2_K, Q2_0, IQ1_S, IQ1_M, IQ4_XS and Q8_0, but reads prompts with them token by token, which is slow.
 
 Unlike the Qwen engine, this one reads the GGUF directly, without a packing step.
@@ -47,6 +54,8 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 | `src/muse_forward.c` | runs the layers of the model, for up to 256 tokens at once |
 | `src/test_kernels.c` | compares the kernels with the CPU |
 | `src/test_engine.c` | writes a small made-up model and tests the engine with it |
+| `test_cpu/cpu_rt.c` | runs the kernels on the CPU, for `make test-cpu` |
+| `test_cpu/kernels_to_cpu.py`, `test_cpu/builtins.h` | turn the kernels into CPU code |
 | `kernels/gemv_decode.cl` | a matrix times the inputs of one token, for IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, Q4_K and Q3_K |
 | `kernels/more_types.cl` | the same for IQ2_XS, Q2_K, Q2_0, IQ1_S, IQ1_M, IQ4_XS and Q8_0 |
 | `kernels/gemm_wmma128.cl` | a matrix times the inputs of 17 to 96 tokens, for reading prompts |

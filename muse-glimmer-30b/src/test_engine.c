@@ -1,5 +1,6 @@
 /* Tests the engine with a small made-up model, which it writes to build/ first.
- *   test_engine [--hsaco kernels.hsaco] */
+ *   test_engine [--hsaco kernels.hsaco]
+ *   test_engine --short      only loading and a prompt of 300 tokens, for make test-cpu */
 #include "muse_engine_int.h"
 #include "test_common.h"
 
@@ -521,10 +522,12 @@ static void change_format(made_model *m, const char *name, uint32_t type) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--hsaco")) hsaco = argv[2];
+    bool all = !(argc == 2 && !strcmp(argv[1], "--short"));
     made_model *m = make_model();
     test_load(m);
     test_refused(m);
-    test_pieces(m, "many tokens at once", 4300);
+    test_pieces(m, "many tokens at once", all ? 4300 : 300);
+    if (!all) goto end;
     test_reuse(m);
     test_one_token(m);
     for (int l = 0; l < LAYERS; l++) m->window[l] = !m->window[l];
@@ -537,6 +540,7 @@ int main(int argc, char **argv) {
     change_format(m, "blk.0.ffn_gate.weight", MUSE_T_Q3_K);
     change_format(m, "blk.2.attn_output.weight", MUSE_T_IQ4_XS);
     test_pieces(m, "formats without a kernel for many tokens", 299);
+end:
     free_model(m);
     unlink(model_path);
     unlink(q1f_path);

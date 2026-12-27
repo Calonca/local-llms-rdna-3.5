@@ -10,7 +10,7 @@ CLANG_GPU ?= clang
 LLD_GPU   ?= $(shell command -v ld.lld >/dev/null 2>&1 && echo ld.lld || echo "zig ld.lld")
 READELF   ?= llvm-readelf
 
-.PHONY: all clean kernels verify-spills test
+.PHONY: all clean kernels verify-spills test test-cpu
 
 all: build/muse_info kernels verify-spills build/test_kernels build/test_engine
 
@@ -49,6 +49,38 @@ build/test_engine: src/test_engine.c src/test_common.h $(ENGINE_SRCS) $(ENGINE_H
 test: build/muse_kernels.hsaco verify-spills build/test_kernels build/test_engine
 	build/test_kernels
 	build/test_engine
+
+# The same on the CPU, with clang, a check of every memory access and waves at different speeds. It needs
+# no graphics card. See test_cpu/cpu_rt.c.
+CPU_CC     := $(CLANG_GPU) -march=native -g1 -fsanitize=address
+CPU_RT     := build/cpu/kernels.o build/cpu/calls.o build/cpu/cpu_rt.o
+CPU_FLAGS  := -O2 -Wall -Wextra -fopenmp -Itest_cpu $(CPPFLAGS)
+# clang's OpenMP library is not always where programs look for it
+CPU_LIBS   := -lm -Wl,-rpath,$(dir $(shell $(CLANG_GPU) -print-file-name=libomp.so))
+CPU_ENGINE := src/muse_load.c src/muse_forward.c src/muse_gguf.c
+
+build/cpu/kernels.o: $(wildcard kernels/*.cl) $(addprefix $(COMMON)/,kernel_common.cl iq_decode.cl iq_tables.h) test_cpu/builtins.h test_cpu/kernels_to_cpu.py
+	mkdir -p build/cpu
+	$(CLANG_GPU) -E -x cl -cl-std=CL1.2 --target=x86_64-linux-gnu -cl-ext=+cl_khr_fp16 -include test_cpu/builtins.h -I$(COMMON) -Ikernels kernels/muse_kernels.cl -o build/cpu/kernels.i
+	python3 test_cpu/kernels_to_cpu.py build/cpu/kernels.i build/cpu/kernels.cl build/cpu/calls.c
+	$(CPU_CC) -O2 -w -x cl -cl-std=CL1.2 --target=x86_64-linux-gnu -cl-ext=+cl_khr_fp16 -mllvm -asan-stack=0 -c build/cpu/kernels.cl -o $@
+
+build/cpu/calls.o: build/cpu/kernels.o test_cpu/cpu_rt.h
+	$(CPU_CC) $(CPU_FLAGS) -mllvm -asan-stack=0 -c build/cpu/calls.c -o $@
+
+# It changes stacks, which AddressSanitizer does not know, so it is built without
+build/cpu/cpu_rt.o: test_cpu/cpu_rt.c test_cpu/cpu_rt.h $(COMMON)/hsa_rt.h | build/cpu/kernels.o
+	$(CPU_CC) $(CPU_FLAGS) -fno-sanitize=address -c $< -o $@
+
+build/cpu/test_kernels: src/test_kernels.c src/muse_gguf.c src/test_common.h src/muse_gguf.h $(CPU_RT)
+	$(CPU_CC) $(CPU_FLAGS) src/test_kernels.c src/muse_gguf.c $(CPU_RT) -o $@ $(CPU_LIBS)
+
+build/cpu/test_engine: src/test_engine.c src/test_common.h $(CPU_ENGINE) $(ENGINE_HDRS) $(CPU_RT)
+	$(CPU_CC) $(CPU_FLAGS) src/test_engine.c $(CPU_ENGINE) $(CPU_RT) -o $@ $(CPU_LIBS)
+
+test-cpu: build/cpu/test_kernels build/cpu/test_engine
+	build/cpu/test_kernels
+	build/cpu/test_engine --short
 
 clean:
 	rm -rf build
