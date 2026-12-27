@@ -86,7 +86,7 @@ def test_stream():
     _, text, _ = stream("SAY([user]ends with ST[end])SAY", stop="STOP")
     check("streaming: a half stop text at the end is sent", text["content"] == "ends with ST", text)
     _, _, parts = stream("x" * 40000 + "SAY([user]ok[end])SAY")
-    check("streaming: signs of life during a long prompt", any(p.startswith(": read") for p in parts), parts[:3])
+    check("streaming: signs of life during a long prompt", any(p.startswith(": ") for p in parts), parts[:3])
 
 
 def test_disconnect():
@@ -111,12 +111,82 @@ def test_reuse():
     check("a second turn reuses the first one and its answer", message(b)["content"] == "two" and known >= before["total_tokens"] - 1, (known, before))
 
 
+def tool(name, parameters=None):
+    return {"type": "function", "function": {"name": name, "description": "d"} | ({} if parameters is None else {"parameters": parameters})}
+
+
+def call_message(name, arguments, id="i"):
+    return {"role": "assistant", "content": None, "tool_calls": [{"id": id, "type": "function", "function": {"name": name, "arguments": arguments}}]}
+
+
+def written(name, **values):
+    """A call as the model writes it"""
+    return f'[to {name}]<atem:function_calls>\n<atem:invoke name="{name}">\n' + "".join(f'<atem:parameter name="{k}">{v}</atem:parameter>\n' for k, v in values.items()) + "</atem:invoke>\n</atem:function_calls>"
+
+
+def calls(m):
+    return [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in m.get("tool_calls", [])]
+
+
+def test_tools():
+    types = {"s": {"type": "string"}, "i": {"type": "integer"}, "f": {"type": "number"}, "b": {"type": "boolean"}, "o": {"type": "object"}, "a": {"type": "array"},
+             "n": {"type": ["string", "null"]}, "u": {"anyOf": [{"type": "integer"}, {"type": "string"}]}, "x": {}}
+    tools = [tool("get", {"type": "object", "properties": types}), tool("put")]
+    say = lambda text, **k: chat("SAY(" + text + ")SAY", tools=tools, **k)[1]
+    a = say("[self]I look.[next]" + written("get", s="Kyoto", i="5") + "[end]")
+    c = message(a)
+    check("a call", calls(c) == [("get", {"s": "Kyoto", "i": 5})] and c["content"] is None and c["reasoning_content"] == "I look." and a["choices"][0]["finish_reason"] == "tool_calls"
+          and c["tool_calls"][0]["type"] == "function" and c["tool_calls"][0]["id"].startswith("call-muse"), a)
+    values = {"s": "12", "i": "-3", "f": "1.50", "b": "true", "o": '{"k": [1, null, "日本"]}', "a": "[]", "n": "null", "u": "7", "x": '{"y": 1}'}
+    check("a call: the types of the schema", calls(message(say(written("get", **values) + "[end]")))
+          == [("get", {"s": "12", "i": -3, "f": 1.5, "b": True, "o": {"k": [1, None, "日本"]}, "a": [], "n": None, "u": "7", "x": {"y": 1}})])
+    odd = {"s": " two\n  lines \"q\" \\ & <b>\n", "i": "0x10", "f": "many", "b": "True", "o": "{broken", "n": "text", "z": "not in the schema"}
+    check("a call: values that do not fit stay text", calls(message(say(written("get", **odd) + "[end]"))) == [("get", odd | {"i": 16, "b": True})])
+    text = 'x</atem:parameter> y <atem:parameter name="q">z'
+    check("a call: a closing tag inside a value", calls(message(say(written("put", s=text, t="1") + "[end]"))) == [("put", {"s": text, "t": 1})])
+    check("a call without parameters", calls(message(say(written("put") + "[end]"))) == [("put", {})])
+    a = say("[say]First.[next]" + written("get", i="1") + "[next]" + written("put", s="b") + "[end]")
+    check("a text and two calls", message(a)["content"] == "First." and calls(message(a)) == [("get", {"i": 1}), ("put", {"s": "b"})]
+          and len({c["id"] for c in message(a)["tool_calls"]}) == 2, a)
+    a = say(written("get", i="1") + "[next]" + written("put", s="b") + "[end]", parallel_tool_calls=False)
+    check("only one call if the client wants that", calls(message(a)) == [("get", {"i": 1})] and a["choices"][0]["finish_reason"] == "tool_calls", a)
+    a = say("[to get]no call at all[end]")
+    check("what is no call becomes the answer", message(a)["content"] == "no call at all" and "tool_calls" not in message(a) and a["choices"][0]["finish_reason"] == "stop", a)
+    a = say('[to get]<atem:invoke name="get"><atem:parameter name="s">half[end]')
+    check("a broken call becomes the answer", "half" in message(a)["content"] and "tool_calls" not in message(a), a)
+    a = say(written("get", s="long " * 20) + "[end]", max_tokens=100)
+    check("a call that is cut off is not sent", "tool_calls" not in message(a) and a["choices"][0]["finish_reason"] == "length", a)
+    a = say(written("get", s="x") + "[end]", tool_choice="none")
+    check("tool_choice none", "tool_calls" not in message(a), a)
+
+    chunks, text, parts = stream("SAY([say]I ST[next]" + written("get", s="日本", i="1") + "[next]" + written("put") + "[end])SAY", tools=tools, stop="STOP")
+    deltas = [c["choices"][0]["delta"] for c in chunks]
+    sent = [d["tool_calls"][0] for d in deltas if "tool_calls" in d]
+    check("streaming: calls", [(c["index"], c["function"]["name"], json.loads(c["function"]["arguments"])) for c in sent] == [(0, "get", {"s": "日本", "i": 1}), (1, "put", {})]
+          and text["content"] == "I ST" and chunks[-1]["choices"][0]["finish_reason"] == "tool_calls", chunks)
+    last_text = max(i for i, d in enumerate(deltas) if "content" in d)
+    check("streaming: the text comes before the calls", last_text < min(i for i, d in enumerate(deltas) if "tool_calls" in d), deltas)
+    _, _, parts = stream("SAY(" + '[to put]<atem:invoke name="put">\n<atem:parameter name="s">' + "[wait]" * 130 + "</atem:parameter>\n</atem:invoke>[end])SAY", tools=tools)
+    check("streaming: signs of life while a call is written", any(p.startswith(": ") for p in parts), parts[:3])
+
+    first = {"role": "user", "content": "SAY(" + "[self]I look.[next]" + written("get", s="Kyoto", i="5", o='{"a": [1, 2]}') + "[end])SAY"}
+    _, a = chat(messages=[first], tools=tools)
+    result = {"role": "tool", "tool_call_id": message(a)["tool_calls"][0]["id"], "content": "SAY([user]It rains.[end])SAY"}
+    _, b = chat(messages=[first, message(a), result], tools=tools)
+    known, before = b["usage"]["prompt_tokens_details"]["cached_tokens"], a["usage"]["total_tokens"]
+    check("the result of a call: the call is not read again", message(b)["content"] == "It rains." and known >= before - 1, (known, before))
+
+
 def test_refused():
     many = [{"role": "user", "content": "a"}]
     for name, body in {
         "no messages": {}, "empty messages": {"messages": []}, "messages is a text": {"messages": "a"}, "an unknown role": {"messages": [{"role": "x", "content": "a"}]},
         "a message that is no object": {"messages": [1]}, "a picture": {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "file:///x"}}]}]},
-        "a content that is a number": {"messages": [{"role": "user", "content": 1}]}, "tools": {"messages": many, "tools": [{"type": "function"}]},
+        "a content that is a number": {"messages": [{"role": "user", "content": 1}]}, "a tool without a name": {"messages": many, "tools": [{"type": "function"}]},
+        "a tool name with other characters": {"messages": many, "tools": [tool("a<|eot|>b")]}, "another type of tool": {"messages": many, "tools": [{"type": "web_search"}]},
+        "parameters that are no object": {"messages": many, "tools": [tool("a", [1])]}, "a forced call": {"messages": many, "tools": [tool("a")], "tool_choice": "required"},
+        "a call with broken arguments": {"messages": many + [call_message("a", "{")]}, "arguments that are a list": {"messages": many + [call_message("a", "[]")]},
+        "a call without a name": {"messages": many + [call_message("", "{}")]}, "a result without a call": {"messages": many + [{"role": "tool", "content": "x"}]},
         "an unknown effort": {"messages": many, "reasoning_effort": "huge"}, "a negative temperature": {"messages": many, "temperature": -1},
         "a text as number": {"messages": many, "top_p": "1"}, "max_tokens of 0": {"messages": many, "max_tokens": 0}, "n of 2": {"messages": many, "n": 2},
         "too many stop texts": {"messages": many, "stop": ["a"] * 9}, "a JSON format": {"messages": many, "response_format": {"type": "json_object"}},
@@ -184,7 +254,7 @@ def main():
         status, _, body = request("GET", "/v1/models")
         check("the list of models", status == 200 and json.loads(body)["data"][0]["id"] == "muse-glimmer-1.5", body)
         check("health", request("GET", "/health")[::2] == (200, b'{"status":"ok"}'))
-        for test in (test_answers, test_stream, test_disconnect, test_reuse, test_refused, test_accepted, test_who_may_ask):
+        for test in (test_answers, test_stream, test_disconnect, test_reuse, test_tools, test_refused, test_accepted, test_who_may_ask):
             test()
     finally:
         server.terminate()

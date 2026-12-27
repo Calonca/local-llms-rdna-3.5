@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
     if (!tok) return 1;
     muse_tokens text = { 0 };
     muse_message m[] = { { .role = MUSE_SYSTEM, .text = system }, { .role = MUSE_USER, .text = files[1] } };
-    muse_chat_prompt(&text, tok, m, 2, strength, NULL);
+    muse_chat_prompt(&text, tok, m, 2, NULL, strength, NULL);
     if (show_prompt) {
         for (uint32_t i = 0; i < text.n; i++) {
             char piece[512];

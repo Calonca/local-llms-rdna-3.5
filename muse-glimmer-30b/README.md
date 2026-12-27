@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B
 
-An engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. `build/muse_run` answers one prompt, and `build/muse_server` is a server for chat programs. Tool calls and faster writing with a draft model are not here yet.
+An engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. `build/muse_run` answers one prompt, and `build/muse_server` is a server for chat programs. Faster writing with a draft model is not here yet.
 
 The model file is `Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf` (10.7 GB) from [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF). On a Radeon 890M, it writes a token in about 110 to 135 ms, which is 7 to 9 tokens per second, and reads a long prompt at about 160 tokens per second.
 
@@ -24,7 +24,8 @@ build/muse_server Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf
 It listens on `http://127.0.0.1:9932/v1` and understands the requests of the OpenAI chat API: `/v1/chat/completions`, with and without streaming, and `/v1/models`. `/health` answers once the model is loaded.
 
 - The reasoning comes separately from the answer, in `reasoning_content`. `reasoning_effort` can be `low` (default), `medium`, `high` or `xhigh`.
-- It uses `max_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed` and `stop` of a request. It refuses tools, pictures and JSON formats.
+- It uses `max_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed` and `stop` of a request. It refuses pictures and JSON formats.
+- The model can call tools: `tools`, `tool_calls` and messages with the role `tool` work as in the OpenAI API. `tool_choice` can be `auto` or `none`. A call is sent when it is complete. Until then, a stream gets a comment every few seconds. If `max_tokens` ends the answer in the middle of a call, that call is not sent.
 - It answers one request at a time. Others wait. When a client closes the connection, the server stops writing for it.
 - The start of a conversation that it has already read is not read again. After an answer of more than about 2000 tokens it can have to read everything again.
 - Only programs on the same computer can use it, and only web pages that come from it.
@@ -85,7 +86,8 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 | `src/muse_tok.c` | cuts text into pieces the way Muse expects, and knows its special tokens |
 | `src/muse_run.c` | answers one prompt |
 | `src/muse_server.c` | the server |
-| `src/muse_chat.c` | turns a conversation into tokens, and splits what the model writes into reasoning and answer |
+| `src/muse_chat.c` | turns a conversation into tokens, and splits what the model writes into reasoning, answer and calls |
+| `src/muse_tools.c` | describes the tools to the model, and turns its calls into JSON and back |
 | `src/muse_info.c` | prints the contents of a model file, or the tokens of a text |
 | `src/muse_load.c` | loads a model into graphics memory |
 | `src/muse_forward.c` | runs the layers of the model, for up to 256 tokens at once |

@@ -45,8 +45,8 @@ ENGINE_HDRS := src/muse_engine.h src/muse_engine_int.h src/muse_gguf.h $(COMMON)
 build/test_engine: src/test_engine.c src/test_common.h $(ENGINE_SRCS) $(ENGINE_HDRS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/test_engine.c $(ENGINE_SRCS) -o $@ -lm -ldl -lpthread
 
-CHAT_SRCS := src/muse_chat.c src/muse_tok.c $(COMMON)/bpe_tokenizer.c $(COMMON)/json.c
-CHAT_HDRS := src/muse_chat.h $(INFO_HDRS) $(COMMON)/json.h
+CHAT_SRCS := src/muse_chat.c src/muse_tools.c src/muse_tok.c $(COMMON)/bpe_tokenizer.c $(COMMON)/json.c
+CHAT_HDRS := src/muse_chat.h src/muse_tools.h $(INFO_HDRS) $(COMMON)/json.h
 
 build/muse_run: src/muse_run.c $(CHAT_SRCS) $(CHAT_HDRS) $(ENGINE_SRCS) $(ENGINE_HDRS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/muse_run.c $(CHAT_SRCS) $(ENGINE_SRCS) -o $@ -lm -ldl -lpthread
@@ -93,7 +93,7 @@ test-cpu: build/cpu/test_kernels build/cpu/test_engine
 
 # The server with a stand-in for the engine, so without a graphics card or a model file, and with a check
 # of every memory access
-build/test_server: src/muse_server.c src/muse_chat.c test_server/engine.c $(COMMON)/http.c $(COMMON)/json.c src/muse_chat.h src/muse_engine.h src/muse_tok.h $(COMMON)/http.h $(COMMON)/json.h | build
+build/test_server: src/muse_server.c src/muse_chat.c src/muse_tools.c test_server/engine.c $(COMMON)/http.c $(COMMON)/json.c src/muse_chat.h src/muse_tools.h src/muse_engine.h src/muse_tok.h $(COMMON)/http.h $(COMMON)/json.h | build
 	$(CLANG_GPU) $(CPPFLAGS) -g -O1 -fsanitize=address,undefined -Wall -Wextra $(filter %.c,$^) -o $@
 
 test-server: build/test_server
