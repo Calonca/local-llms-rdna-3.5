@@ -4,7 +4,9 @@ An engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen on
 
 The model file is `Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf` (10.7 GB) from [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF). On a Radeon 890M, it writes a token in about 110 to 135 ms, which is 7 to 9 tokens per second, and reads a long prompt at about 160 tokens per second.
 
-To start, it needs about 12.3 GB of free memory: 11.2 GB for the model and a context of 32768 tokens, and 1.1 GB that stays free for other programs. This counts the free part of the memory reserved for the graphics card, without 512 MB for the desktop, and the available system memory together. If there is less, it says so and does not start.
+A smaller file also works: `Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf` (8.9 GB) from [`oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF`](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF), under the Apache License 2.0. Its page compares the answers of both files. The examples here use the larger file.
+
+To start, the larger file needs about 12.3 GB of free memory: 11.2 GB for the model and a context of 32768 tokens, and 1.1 GB that stays free for other programs. This counts the free part of the memory reserved for the graphics card, without 512 MB for the desktop, and the available system memory together. If there is less, it says so and does not start.
 
 `make` also compiles the kernels, so it needs `clang`, `ld.lld` and `llvm-readelf`.
 
@@ -75,9 +77,9 @@ The test then writes a small made-up model to `build/`, with four layers and a s
 
 It cannot tell how long a kernel takes on the card, and it does not notice when a kernel starts before an earlier one has finished. The engine gets only a short test here, with a prompt of a few hundred tokens.
 
-Matrices in five formats have fast kernels for prompts: IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S and Q4_K. The engine also accepts matrices in Q3_K, IQ2_XS, Q2_K, Q2_0, IQ1_S, IQ1_M, IQ4_XS and Q8_0, but reads prompts with them token by token, which is slow.
+Matrices in nine formats have fast kernels for prompts: IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q4_K and Q5_K. The engine also accepts matrices in Q3_K, Q2_K, Q2_0, IQ1_M and Q8_0, but reads prompts with them token by token, which is slow.
 
-The output layer does not multiply the whole output matrix. With a copy that has 1 bit per weight it first works out a rough value for every token, and then the exact values of about 2048 with the highest ones. The next token is always one of these, or a control token. So the most likely token can be missing. The exact values come from the graphics card if `output.weight` is IQ3_S, as in the model file above, and from the CPU for other formats.
+The output layer does not multiply the whole output matrix. With a copy that has 1 bit per weight it first works out a rough value for every token, and then the exact values of about 2048 with the highest ones. The next token is always one of these, or a control token. So the most likely token can be missing. The exact values come from the graphics card if `output.weight` is IQ3_S or IQ3_XXS, as in the two model files above, and from the CPU for other formats.
 
 Unlike the Qwen engine, this one reads the GGUF directly, without a packing step.
 
@@ -98,12 +100,12 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 | `test_cpu/cpu_rt.c` | runs the kernels on the CPU, for `make test-cpu` |
 | `test_cpu/kernels_to_cpu.py`, `test_cpu/builtins.h` | turn the kernels into CPU code |
 | `kernels/gemv_decode.cl` | a matrix times the inputs of one token, for IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, Q4_K and Q3_K |
-| `kernels/more_types.cl` | the same for IQ2_XS, Q2_K, Q2_0, IQ1_S, IQ1_M, IQ4_XS and Q8_0 |
-| `kernels/gemm_wmma128.cl` | a matrix times the inputs of 17 to 96 tokens, for reading prompts |
+| `kernels/more_types.cl` | the same for IQ2_XS, Q2_K, Q2_0, IQ1_S, IQ1_M, IQ4_XS, Q5_K and Q8_0 |
+| `kernels/gemm_wmma128.cl` | a matrix times the inputs of 17 to 96 tokens, for reading prompts. For Q5_K also of 2 to 16. |
 | `kernels/gemm_wmma256.cl` | the same for 97 to 256 tokens |
 | `kernels/ffn_wmma256.cl` | the feed-forward part of a layer for 97 to 256 tokens |
 | `kernels/q4k_few.cl` | a Q4_K matrix times the inputs of 2 to 16 tokens |
-| `kernels/check.cl` | the same for IQ2_XXS, IQ2_S, IQ3_XXS and IQ3_S |
+| `kernels/check.cl` | the same for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S and IQ4_XS |
 | `kernels/attention.cl` | attention for one token, and for up to 16 tokens at the start of a text |
 | `kernels/attention_few.cl` | the same for 2 to 16 tokens later in a text |
 | `kernels/attention_wmma.cl` | the same for more than 16 tokens |
