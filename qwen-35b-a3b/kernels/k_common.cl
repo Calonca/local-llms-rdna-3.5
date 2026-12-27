@@ -6,18 +6,12 @@
 
 /* ---------------- Low-level RDNA 3.5 gfx1150 helpers ---------------- */
 
-static inline uint32_t wg_z(void)  { return __builtin_amdgcn_workgroup_id_z(); }
-
 static inline float fast_logf(float x) {
     return __builtin_elementwise_log2(x) * 0.6931471805599453f;
 }
 
 static inline float fast_sqrtf(float x) {
     return __builtin_elementwise_sqrt(x);
-}
-
-static inline float fast_sigmoid(float x) {
-    return 1.0f / (1.0f + fast_expf(-x));
 }
 
 static inline float fast_softplus(float x) {
