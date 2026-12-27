@@ -2,7 +2,7 @@
 
 This folder will hold an engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. It arrives in small parts. **It cannot run the model yet.**
 
-What is here now: the code that reads the model file, the tokenizer, a small program that shows both, and the first kernels for the graphics card with a test. Nothing calls the kernels yet, except the test.
+What is here now: the code that reads the model file, the tokenizer, a small program that shows both, the kernels for the graphics card, and the part of the engine that loads a model, each with a test. Nothing calls the kernels yet, except the test.
 
 `make` also compiles the kernels, so it needs `clang`, `ld.lld` and `llvm-readelf`. The small program alone needs only a C compiler: `make build/muse_info`.
 
@@ -32,6 +32,8 @@ build/muse_info Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf "<|start|>user<|message|>He
 
 `make test` runs the kernels on the graphics card with made-up inputs and matrices, and compares the results with the same calculation on the CPU. It needs a `gfx1150` card and no model file. `build/test_kernels --model file.gguf` takes the matrices from a model file instead. It reads one matrix per format, never the whole model.
 
+The test then writes a small made-up model to `build/`, with four layers and a small vocabulary, and runs the engine with it.
+
 Unlike the Qwen engine, this one reads the GGUF directly, without a packing step.
 
 | File | What it does |
@@ -39,7 +41,9 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 | `src/muse_gguf.c` | reads the GGUF header, loads tensors, turns weights into floats on the CPU, makes the 1-bit copy of the output matrix |
 | `src/muse_tok.c` | cuts text into pieces the way Muse expects, and knows its special tokens |
 | `src/muse_info.c` | prints the contents of a model file, or the tokens of a text |
+| `src/muse_load.c` | loads a model into graphics memory |
 | `src/test_kernels.c` | compares the kernels with the CPU |
+| `src/test_engine.c` | writes a small made-up model and tests the engine with it |
 | `kernels/gemv_decode.cl` | a matrix times the inputs of one token, for IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, Q4_K and Q3_K |
 | `kernels/more_types.cl` | the same for IQ2_XS, Q2_K, Q2_0, IQ1_S, IQ1_M, IQ4_XS and Q8_0 |
 | `kernels/gemm_wmma128.cl` | a matrix times the inputs of 17 to 96 tokens, for reading prompts |

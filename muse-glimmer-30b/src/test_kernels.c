@@ -4,6 +4,7 @@
  *   test_kernels [--hsaco kernels.hsaco] [--model file.gguf] */
 #include "hsa_rt.h"
 #include "muse_gguf.h"
+#include "test_common.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -15,14 +16,6 @@
 typedef struct { float scale, sum_x; int8_t q[64]; } act64;
 
 static hsa_ctx rt;
-static int bad;
-
-/* Same numbers in every run, from -1 to 1 */
-static float rnd(void) {
-    static uint32_t s = 12345;
-    s = s * 1664525u + 1013904223u;
-    return (float)((double)s / 2147483648.0 - 1.0);
-}
 
 static void *gpu_alloc(size_t n) {
     void *p = drm_rt_alloc_fine(&rt, n);
@@ -51,12 +44,6 @@ static void run3(const char *name, uint32_t gx, uint32_t gy, uint32_t gz, uint16
 
 static void run(const char *name, uint32_t gx, uint32_t gy, uint16_t wx, const void *args, size_t size) {
     run3(name, gx, gy, 1, wx, args, size);
-}
-
-static void report(const char *name, double err, double limit, const char *unit) {
-    int ok = err <= limit; /* false for NaN */
-    printf("%-41s %-22s %.1e  %s\n", name, unit, err, ok ? "ok" : "WRONG");
-    if (!ok) bad++;
 }
 
 /* Largest difference, relative to the typical size of the values */
@@ -382,22 +369,6 @@ static const struct { uint32_t type; const char *name; int ffn, many; } formats[
     { MUSE_T_IQ2_XS, "iq2xs", 0, 0 }, { MUSE_T_Q2_K, "q2k", 0, 0 }, { MUSE_T_Q2_0, "q20", 0, 0 },
     { MUSE_T_IQ1_S, "iq1s", 0, 0 }, { MUSE_T_IQ1_M, "iq1m", 0, 0 }, { MUSE_T_IQ4_XS, "iq4xs", 0, 0 },
     { MUSE_T_Q8_0, "q80", 0, 0 } };
-
-/* Any bits are valid weights, except in the 16-bit float scales: make those 2^-7 to 2^-5, + or - */
-static void random_matrix(uint32_t type, uint8_t *w, size_t bytes) {
-    for (size_t i = 0; i < bytes; i++) w[i] = (uint8_t)(int)(rnd() * 128);
-    size_t block = muse_ggml_block_bytes(type);
-    for (uint8_t *b = w; b < w + bytes; b += block) {
-        if (type == MUSE_T_IQ1_M) { /* the scale is split over the top 4 bits of four numbers, lowest first */
-            uint16_t *h = (uint16_t *)(b + 48);
-            h[2] = (uint16_t)(h[2] & 0x7FFF);
-            h[3] = (uint16_t)((h[3] & 0x8FFF) | 0x2000);
-            continue;
-        }
-        uint16_t *h = (uint16_t *)(type == MUSE_T_Q3_K ? b + 108 : type == MUSE_T_Q2_K ? b + 80 : b);
-        for (int i = 0; i < (type == MUSE_T_Q4_K || type == MUSE_T_Q2_K ? 2 : 1); i++) h[i] = (uint16_t)((h[i] & 0x87FF) + 0x2000);
-    }
-}
 
 /* Row of a matrix times the inputs */
 static double dot(const float *w, const act64 *x, uint32_t k) {
