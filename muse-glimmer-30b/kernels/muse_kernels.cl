@@ -1,0 +1,6 @@
+/* All Muse Glimmer kernels, compiled as one file */
+
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+
+#include "common.cl"
+#include "norms.cl"

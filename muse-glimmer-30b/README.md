@@ -2,7 +2,9 @@
 
 This folder will hold an engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. It arrives in small parts. **It cannot run the model yet.**
 
-What is here now: the code that reads the model file, the tokenizer, and a small program that shows both.
+What is here now: the code that reads the model file, the tokenizer, a small program that shows both, and the first kernels for the graphics card with a test. Nothing calls the kernels yet, except the test.
+
+`make` also compiles the kernels, so it needs `clang`, `ld.lld` and `llvm-readelf`. The small program alone needs only a C compiler: `make build/muse_info`.
 
 ```bash
 make
@@ -28,6 +30,8 @@ With a text after the file name, it prints the tokens of that text:
 build/muse_info Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf "<|start|>user<|message|>Hello"
 ```
 
+`make test` runs the kernels on the graphics card with made-up inputs, and compares the results with the same calculation on the CPU. It needs a `gfx1150` card and no model file.
+
 Unlike the Qwen engine, this one reads the GGUF directly, without a packing step.
 
 | File | What it does |
@@ -35,8 +39,11 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 | `src/muse_gguf.c` | reads the GGUF header, loads tensors, turns weights into floats on the CPU |
 | `src/muse_tok.c` | cuts text into pieces the way Muse expects, and knows its special tokens |
 | `src/muse_info.c` | prints the contents of a model file, or the tokens of a text |
+| `src/test_kernels.c` | compares the kernels with the CPU |
+| `kernels/common.cl` | layout of the stored keys and values, SiLU |
+| `kernels/norms.cl` | normalization, the residual sum, position rotation, storing keys and values |
 
-The tables for the IQ formats are in `../common/iq_tables.h`. The part of the tokenizer that all models share is in `../common/bpe_tokenizer.c`.
+The tables for the IQ formats are in `../common/iq_tables.h`. The part of the tokenizer that all models share is in `../common/bpe_tokenizer.c`. The kernel helpers that both engines use are in `../common/kernel_common.cl`.
 
 The tokenizer follows the pattern in the model's original `tokenizer.json`, and gives the same tokens as the Hugging Face `tokenizers` library with that file. The only exception is characters that were added or changed in newer Unicode versions than the library uses.
 
