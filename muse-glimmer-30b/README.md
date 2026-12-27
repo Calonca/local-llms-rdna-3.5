@@ -47,6 +47,8 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 | `kernels/ffn_wmma256.cl` | the feed-forward part of a layer for 97 to 256 tokens |
 | `kernels/q4k_few.cl` | a Q4_K matrix times the inputs of 2 to 16 tokens |
 | `kernels/attention.cl` | attention for one token, and for up to 16 tokens at the start of a text |
+| `kernels/attention_few.cl` | the same for 2 to 16 tokens later in a text |
+| `kernels/attention_wmma.cl` | the same for more than 16 tokens |
 | `kernels/common.cl` | layout of the stored keys and values, SiLU |
 | `kernels/norms.cl` | normalization, the residual sum, position rotation, storing keys and values |
 

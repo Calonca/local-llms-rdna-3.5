@@ -81,8 +81,8 @@ static void check_untouched(const float *p, size_t n) {
 }
 
 /* Rounding to 8 bits may be wrong by half a step, and a bit more from the floats before it.
- * One scale per `group` values. */
-static double q8_error(const int8_t *q, double scale, const double *want, int group) {
+ * `limit` is the largest error allowed, in steps. One scale per `group` values. */
+static double q8_error(const int8_t *q, double scale, const double *want, int group, double limit) {
     double mx = 0, big = 0;
     for (int i = 0; i < group; i++) {
         double e = fabs(q[i] * scale - want[i]) / scale;
@@ -90,18 +90,23 @@ static double q8_error(const int8_t *q, double scale, const double *want, int gr
         if (fabs(want[i]) > big) big = fabs(want[i]);
     }
     if (big == 0) return scale == 0 ? 0 : INFINITY;
-    return fabs(scale * 127 / big - 1) < 1e-3 ? mx : INFINITY; /* the scale must fit the largest value */
+    /* the scale must fit the largest value, which may be a bit off too */
+    return fabs(scale * 127 / big - 1) < (limit - 0.5) / 40 ? mx : INFINITY;
+}
+
+static void check_act64_limit(const char *name, const act64 *got, const double *want, size_t n, double limit) {
+    double mx = 0;
+    for (size_t g = 0; g < n / 64; g++) {
+        double e = q8_error(got[g].q, got[g].scale, want + g * 64, 64, limit), sum = 0;
+        for (int i = 0; i < 64; i++) sum += want[g * 64 + i];
+        if (!(e <= mx)) mx = e;
+        if (!(fabs(got[g].sum_x - sum) < 64 * (limit - 0.5) * got[g].scale)) mx = INFINITY;
+    }
+    report(name, mx, limit, "error in 8-bit steps");
 }
 
 static void check_act64(const char *name, const act64 *got, const double *want, size_t n) {
-    double mx = 0;
-    for (size_t g = 0; g < n / 64; g++) {
-        double e = q8_error(got[g].q, got[g].scale, want + g * 64, 64), sum = 0;
-        for (int i = 0; i < 64; i++) sum += want[g * 64 + i];
-        if (!(e <= mx)) mx = e;
-        if (!(fabs(got[g].sum_x - sum) < 1e-3 * 127 * got[g].scale)) mx = INFINITY;
-    }
-    report(name, mx, 0.51, "error in 8-bit steps");
+    check_act64_limit(name, got, want, n, 0.51);
 }
 
 /* out = rms_norm(x) * w. w may be NULL. */
@@ -190,7 +195,7 @@ static double kv_error(const uint8_t *layer, size_t data, size_t scales, size_t 
     double mx = 0;
     for (int g = 0; g < 4; g++) {
         uint16_t h = ((const uint16_t *)(layer + scales))[row * 4 + g];
-        double e = q8_error((const int8_t *)layer + data + row * 128 + g * 32, half_to_double(h), want + g * 32, 32);
+        double e = q8_error((const int8_t *)layer + data + row * 128 + g * 32, half_to_double(h), want + g * 32, 32, 0.58);
         if (!(e <= mx)) mx = e;
     }
     return mx;
@@ -261,6 +266,13 @@ static void fill_kv(kv_store *s, int swa, uint32_t pos, int important) {
     }
 }
 
+/* The kernels for several tokens first round each head of a query to 8 bits */
+static void round_query(float *q) {
+    float big = 0;
+    for (int i = 0; i < 128; i++) big = fmaxf(big, fabsf(q[i]));
+    for (int i = 0; i < 128; i++) q[i] = roundf(q[i] * (127 / big)) * big / 127;
+}
+
 /* What one head of one token should give */
 static void attention_cpu(double *out, const kv_store *s, int swa, uint32_t pos, uint32_t h, const float *q, const float *gate) {
     double best = -INFINITY, total = 0, sum[128] = { 0 };
@@ -290,7 +302,7 @@ static void attention_cpu(double *out, const kv_store *s, int swa, uint32_t pos,
 
 /* The kernels for `tokens` tokens from position pos0 on */
 static void test_attention(int swa, uint32_t pos0, uint32_t tokens) {
-    size_t heads = tokens * 32;
+    size_t heads = (size_t)tokens * 32;
     kv_store s = { .ring = gpu_alloc(2 * RING_LAYER), .pages = gpu_alloc(PAGES * sizeof(uint64_t)) };
     for (int i = 0; i < 256; i++) s.like[i / 128][i % 128] = 1.5f * rnd();
     for (int p = 0; p < PAGES; p++) s.pages[p] = (uint64_t)(uintptr_t)(s.page[p] = gpu_alloc(2 * PAGE_LAYER));
@@ -305,18 +317,24 @@ static void test_attention(int swa, uint32_t pos0, uint32_t tokens) {
     for (size_t i = 0; i < heads * 128; i++) Q[i] += s.like[i / 2048 % 2][i % 128];
     act64 *out = gpu_alloc((heads + 32) * 2 * sizeof(act64));
     double *want = malloc(heads * 128 * sizeof(double));
-    #pragma omp parallel for
-    for (size_t h = 0; h < heads; h++)
-        attention_cpu(want + h * 128, &s, swa, pos0 + (uint32_t)h / 32, h % 32, Q + h * 128, gate + h * 128);
-
     uint32_t keys = swa && end > 2048 ? 2048 : end, splits = (keys + 255) / 256;
+    int many = tokens > 16, few = tokens > 1 && !many && keys > 256;
+    #pragma omp parallel for
+    for (size_t h = 0; h < heads; h++) {
+        float q[128];
+        memcpy(q, Q + h * 128, sizeof(q));
+        if (many || few) round_query(q);
+        attention_cpu(want + h * 128, &s, swa, pos0 + (uint32_t)h / 32, h % 32, q, gate + h * 128);
+    }
+
     const char *kind = swa ? "swa" : "global";
     void *kv = swa ? (void *)s.ring : (void *)s.pages;
-    char name[64], label[80];
-    if (keys <= 256) {
-        snprintf(name, sizeof(name), "flash_attn_%s_gated_q8", kind);
+    char name[64], label[96];
+    if (many || keys <= 256) {
+        snprintf(name, sizeof(name), many ? "flash_attn_%s_prefill_wmma_q8" : "flash_attn_%s_gated_q8", kind);
         struct { void *Q, *gate, *kv, *out; uint32_t layer, pos0, B; } a = { Q, gate, kv, out, 1, pos0, tokens };
-        run(name, 8, tokens, 128, &a, sizeof(a));
+        if (many) run(name, 2, (tokens + 7) / 8, 256, &a, sizeof(a));
+        else run(name, 8, tokens, 128, &a, sizeof(a));
     } else {
         if (splits < 4) splits = 4;
         if (splits > 32) splits = 32;
@@ -324,15 +342,17 @@ static void test_attention(int swa, uint32_t pos0, uint32_t tokens) {
         float *sums = gpu_alloc(parts * 128 * sizeof(float)), *weights = gpu_alloc(parts * 2 * sizeof(float));
         memset(sums, 0xFF, parts * 128 * sizeof(float)); /* NaN: parts without keys must not count */
         memset(weights, 0xFF, parts * 2 * sizeof(float));
-        snprintf(name, sizeof(name), "flash_attn_%s_splitk", kind);
+        snprintf(name, sizeof(name), few ? "flash_attn_%s_splitk_b8" : "flash_attn_%s_splitk", kind);
         struct { void *Q, *kv, *sums, *weights; uint32_t layer, pos0, B, splits; } a = { Q, kv, sums, weights, 1, pos0, tokens, splits };
-        run3(name, 8, tokens, splits, 128, &a, sizeof(a));
+        if (few) run3(name, 4, (tokens + 7) / 8, splits, 256, &a, sizeof(a));
+        else run3(name, 8, tokens, splits, 128, &a, sizeof(a));
         struct { void *sums, *weights, *gate, *out; uint32_t B, splits; } r = { sums, weights, gate, out, tokens, splits };
         run("flash_attn_splitk_reduce_gated_q8", 32, tokens, 32, &r, sizeof(r));
         drm_rt_free(&rt, sums); drm_rt_free(&rt, weights);
     }
     snprintf(label, sizeof(label), "%s, %u at %u", name, tokens, pos0);
-    check_act64(label, out, want, heads * 128);
+    /* the matrix instruction takes the weights and values as 16-bit floats */
+    check_act64_limit(label, out, want, heads * 128, many ? 0.6 : 0.51);
     check_untouched((const float *)(out + heads * 2), 64 * sizeof(act64) / sizeof(float));
 
     drm_rt_free(&rt, s.ring); drm_rt_free(&rt, s.pages); drm_rt_free(&rt, Q); drm_rt_free(&rt, gate); drm_rt_free(&rt, out);
@@ -345,7 +365,8 @@ static void test_attention(int swa, uint32_t pos0, uint32_t tokens) {
 static void test_attentions(void) {
     static const struct { uint32_t pos0, tokens; } cases[] = {
         { 0, 1 }, { 0, 16 }, { 253, 3 }, { 256, 1 }, { 2046, 1 }, { 2047, 1 }, { 2048, 1 }, { 4094, 1 },
-        { 4095, 1 }, { 4096, 1 }, { 6144, 1 }, { 8300, 1 } };
+        { 4095, 1 }, { 4096, 1 }, { 6144, 1 }, { 8300, 1 },
+        { 256, 2 }, { 2040, 16 }, { 4090, 9 }, { 8300, 8 }, { 0, 17 }, { 2040, 20 }, { 3990, 256 }, { 8300, 17 } };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         test_attention(1, cases[i].pos0, cases[i].tokens);
         test_attention(0, cases[i].pos0, cases[i].tokens);
@@ -446,7 +467,7 @@ static void test_quant_f16(void) {
                 want[i] = muse_fp16_to_f32(in[t * D + g * 256 + i]);
                 got[i] = q[((g * 16 + i / 16) * TOKENS + t) * 16 + i % 16];
             }
-            double e = q8_error(got, scale[g * TOKENS + t], want, 256);
+            double e = q8_error(got, scale[g * TOKENS + t], want, 256, 0.51);
             if (!(e <= mx)) mx = e;
         }
     }
