@@ -4,6 +4,7 @@
 #include "http.h"
 #include "muse_chat.h"
 #include "muse_engine.h"
+#include "muse_tools.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -58,6 +59,11 @@ typedef struct {
     muse_message *messages;
     char        **texts;      /* made from contents with several parts, to be freed */
     int           n, n_texts;
+    muse_call    *calls;      /* of all messages */
+    jval         *arguments;  /* of the calls, to be freed */
+    int           n_calls, n_arguments;
+    const jval   *tools;      /* NULL: none */
+    bool          one_call;   /* no more than one at once */
     bool          stream;
     uint32_t      max_tokens; /* 0: as many as there is room for */
     int           strength;
@@ -69,7 +75,10 @@ typedef struct {
 
 static void free_request(chat_request *r) {
     for (int i = 0; i < r->n_texts; i++) free(r->texts[i]);
+    for (int i = 0; i < r->n_arguments; i++) jval_free(&r->arguments[i]);
     free(r->texts);
+    free(r->calls);
+    free(r->arguments);
     free(r->messages);
 }
 
@@ -102,34 +111,97 @@ static const char *content_text(chat_request *r, const jval *content, const char
     return r->texts[r->n_texts++] = b.data;
 }
 
-static bool read_messages(chat_request *r, const jval *list, const char **why) {
-    if (!list || list->type != J_ARR || list->count == 0) { *why = "\"messages\" is missing or empty"; return false; }
-    r->messages = calloc(list->count, sizeof(*r->messages));
-    r->texts = calloc(list->count, sizeof(*r->texts));
-    if (!r->messages || !r->texts) { *why = "out of memory"; return false; }
-    for (size_t i = 0; i < list->count; i++) {
-        static const char *roles[] = { "system", "developer", "user", "assistant" }; /* in the order of muse_role */
-        const jval *m = &list->items[i];
-        const char *role = jstr_or(jobj_get(m, "role"), "");
-        int k = 0;
-        while (k < 4 && strcmp(role, roles[k]) != 0) k++;
-        if (k == 4) { *why = "a message has a role that is not supported"; return false; }
-        const jval *reasoning = jobj_get(m, "reasoning_content");
-        if (!reasoning) reasoning = jobj_get(m, "reasoning");
-        const char *text = content_text(r, jobj_get(m, "content"), why);
-        if (!text) return false;
-        r->messages[r->n++] = (muse_message){ .role = (muse_role)k, .text = text, .reasoning = jstr_or(reasoning, "") };
+static const jval *calls_of(const jval *message) {
+    const jval *calls = jobj_get(message, "tool_calls");
+    return calls && calls->type == J_ARR && calls->count ? calls : NULL;
+}
+
+/* The calls of a message that the assistant wrote */
+static bool read_calls(chat_request *r, muse_message *m, const jval *calls, const char **why) {
+    static const jval none = { .type = J_OBJ };
+    m->calls = r->calls + r->n_calls;
+    for (size_t i = 0; calls && i < calls->count; i++) {
+        const jval *f = jobj_get(&calls->items[i], "function"), *a = jobj_get(f, "arguments");
+        const char *name = jstr_or(jobj_get(f, "name"), "");
+        if (!muse_tool_name_ok(name)) { *why = "a call has no valid name"; return false; }
+        if (!a || a->type == J_NULL || (a->type == J_STR && !*a->sval)) a = &none;
+        if (a->type == J_STR) {
+            jparser p = { a->sval, a->slen, 0 };
+            jval *v = &r->arguments[r->n_arguments];
+            if (!jparse_val(&p, v, 0)) { *why = "the arguments of a call are not valid JSON"; return false; }
+            r->n_arguments++;
+            a = v;
+        }
+        if (a->type != J_OBJ) { *why = "the arguments of a call must be a JSON object"; return false; }
+        r->calls[r->n_calls++] = (muse_call){ name, a };
+        m->n_calls++;
     }
     return true;
 }
 
-static bool is_list_with_items(const jval *v) { return v && v->type == J_ARR && v->count > 0; }
+/* A result names its tool, or only the id of the call */
+static const char *tool_of_result(const jval *list, const jval *result) {
+    const char *name = jstr_or(jobj_get(result, "name"), ""), *id = jstr_or(jobj_get(result, "tool_call_id"), "");
+    if (*name || !*id) return name;
+    name = id;
+    for (size_t i = 0; i < list->count; i++) {
+        const jval *calls = calls_of(&list->items[i]);
+        for (size_t k = 0; calls && k < calls->count; k++)
+            if (!strcmp(jstr_or(jobj_get(&calls->items[k], "id"), ""), id)) name = jstr_or(jobj_get(jobj_get(&calls->items[k], "function"), "name"), "");
+    }
+    return name;
+}
+
+static bool read_messages(chat_request *r, const jval *list, const char **why) {
+    if (!list || list->type != J_ARR || list->count == 0) { *why = "\"messages\" is missing or empty"; return false; }
+    size_t n_calls = 0;
+    for (size_t i = 0; i < list->count; i++) if (calls_of(&list->items[i])) n_calls += calls_of(&list->items[i])->count;
+    r->messages = calloc(list->count, sizeof(*r->messages));
+    r->texts = calloc(list->count, sizeof(*r->texts));
+    r->calls = calloc(n_calls + 1, sizeof(*r->calls));
+    r->arguments = calloc(n_calls + 1, sizeof(*r->arguments));
+    if (!r->messages || !r->texts || !r->calls || !r->arguments) { *why = "out of memory"; return false; }
+    for (size_t i = 0; i < list->count; i++) {
+        static const char *roles[] = { "system", "developer", "user", "assistant", "tool" }; /* in the order of muse_role */
+        const jval *m = &list->items[i];
+        const char *role = jstr_or(jobj_get(m, "role"), "");
+        int k = 0;
+        while (k < 5 && strcmp(role, roles[k]) != 0) k++;
+        if (k == 5) { *why = "a message has a role that is not supported"; return false; }
+        const jval *reasoning = jobj_get(m, "reasoning_content");
+        if (!reasoning) reasoning = jobj_get(m, "reasoning");
+        const char *text = content_text(r, jobj_get(m, "content"), why);
+        if (!text) return false;
+        muse_message *out = &r->messages[r->n++];
+        *out = (muse_message){ .role = (muse_role)k, .text = text, .reasoning = jstr_or(reasoning, "") };
+        if (k == MUSE_ASSISTANT && !read_calls(r, out, calls_of(m), why)) return false;
+        if (k == MUSE_TOOL && !muse_tool_name_ok(out->tool = tool_of_result(list, m))) { *why = "a tool message belongs to no call"; return false; }
+    }
+    return true;
+}
+
+static bool read_tools(chat_request *r, const jval *req, const char **why) {
+    const jval *tools = jobj_get(req, "tools"), *choice = jobj_get(req, "tool_choice"), *parallel = jobj_get(req, "parallel_tool_calls");
+    const char *how = jstr_or(choice, "auto");
+    if ((choice && choice->type == J_OBJ) || (strcmp(how, "auto") && strcmp(how, "none"))) { *why = "\"tool_choice\" can only be auto or none"; return false; }
+    r->one_call = parallel && parallel->type == J_BOOL && !parallel->bval;
+    if (!tools || tools->type == J_NULL || (tools->type == J_ARR && !tools->count)) return true;
+    if (tools->type != J_ARR) { *why = "\"tools\" must be a list"; return false; }
+    for (size_t i = 0; i < tools->count; i++) {
+        const jval *f = muse_tool_function(&tools->items[i]), *p = jobj_get(f, "parameters");
+        if (strcmp(jstr_or(jobj_get(&tools->items[i], "type"), "function"), "function")) { *why = "only tools of the type \"function\" are supported"; return false; }
+        if (!muse_tool_name_ok(jstr_or(jobj_get(f, "name"), ""))) { *why = "a tool has no valid name"; return false; }
+        if (p && p->type != J_OBJ && p->type != J_NULL) { *why = "the parameters of a tool must be a JSON schema"; return false; }
+    }
+    if (!strcmp(how, "auto")) r->tools = tools;
+    return true;
+}
 
 /* Returns false, with a reason, if the server cannot do what the request asks */
 static bool read_request(const server *s, const jval *req, chat_request *r, const char **why) {
     *r = (chat_request){ .sampling = s->sampling, .random = (uint64_t)time(NULL) * 1000003u + s->requests };
     if (!read_messages(r, jobj_get(req, "messages"), why)) return false;
-    if (is_list_with_items(jobj_get(req, "tools"))) { *why = "tools are not supported yet"; return false; }
+    if (!read_tools(r, req, why)) return false;
     const char *format = jstr_or(jobj_get(jobj_get(req, "response_format"), "type"), "text");
     if (strcmp(format, "text") != 0) { *why = "only the response format \"text\" is supported"; return false; }
 
@@ -178,6 +250,8 @@ typedef struct {
     double        last_sent;
     sbuf          reasoning, answer;
     size_t        n_sent;  /* bytes of the answer that the client has */
+    sbuf          calls;   /* as a JSON list, without the brackets */
+    int           n_calls;
 } reply;
 
 static void send_chunk(reply *r, const char *text, size_t n) {
@@ -230,16 +304,69 @@ static bool cut_at_stop(const chat_request *q, sbuf *answer, size_t from) {
     return true;
 }
 
-/* During a long prompt: stops when the client is gone, and sends a comment every few seconds, so that it
- * does not give up */
+/* Adds text to the answer. Returns false when it ends with a stop text. */
+static bool add_answer(const chat_request *q, reply *r, const char *text, size_t n) {
+    size_t from = r->answer.len;
+    sb_append(&r->answer, text, n);
+    if (cut_at_stop(q, &r->answer, from)) return false;
+    size_t sure = r->answer.len - maybe_stop(q, &r->answer);
+    if (sure > r->n_sent) {
+        send_text(r, "content", r->answer.data + r->n_sent, sure - r->n_sent);
+        r->n_sent = sure;
+    }
+    return true;
+}
+
+static void send_call(reply *r, const sbuf *name, const sbuf *arguments) {
+    sbuf b;
+    sb_init(&b, arguments->len + 256);
+    if (r->stream) sb_printf(&b, "{\"tool_calls\":[{\"index\":%d,", r->n_calls);
+    else sb_puts(&b, r->n_calls ? ",{" : "{");
+    sb_printf(&b, "\"id\":\"call%s_%d\",\"type\":\"function\",\"function\":{\"name\":", r->id + strlen("chatcmpl"), r->n_calls);
+    sb_append_json_str(&b, name->data, name->len);
+    sb_puts(&b, ",\"arguments\":");
+    sb_append_json_str(&b, arguments->data, arguments->len);
+    sb_puts(&b, r->stream ? "}}]}" : "}}");
+    if (r->stream) send_delta(r, b.data, "null}]");
+    else sb_append(&r->calls, b.data, b.len);
+    r->n_calls++;
+    sb_free(&b);
+}
+
+/* Sends the calls in a message that is complete. What cannot be read as a call becomes part of the answer,
+ * so that it is not lost. */
+static void send_calls(const chat_request *q, reply *r, const sbuf *message) {
+    sbuf name, arguments;
+    sb_init(&name, 64);
+    sb_init(&arguments, 256);
+    /* The client must have all text before the calls */
+    send_text(r, "content", r->answer.data + r->n_sent, r->answer.len - r->n_sent);
+    r->n_sent = r->answer.len;
+    const char *rest = message->data;
+    do {
+        const char *next = muse_tools_read_call(rest, q->tools, &name, &arguments);
+        if (!next) { add_answer(q, r, rest, strlen(rest)); break; }
+        send_call(r, &name, &arguments);
+        rest = next;
+    } while (strstr(rest, "<atem:invoke") && !q->one_call);
+    sb_free(&name);
+    sb_free(&arguments);
+}
+
+/* A comment after a few seconds in which nothing else was sent, so that the client does not give up. A call
+ * is sent when it is complete, and writing it can take minutes. */
+static void send_sign_of_life(reply *r, uint32_t done, uint32_t n) {
+    if (!r->stream || r->gone || seconds() - r->last_sent <= 5) return;
+    char text[64];
+    int len = snprintf(text, sizeof(text), ": %u of %u tokens\n\n", done, n);
+    send_chunk(r, text, (size_t)len);
+}
+
+/* During a long prompt: stops when the client is gone */
 static bool while_reading(void *arg, uint32_t done, uint32_t n) {
     reply *r = arg;
     if (!r->gone && http_client_gone(r->c->fd)) r->gone = true;
-    if (r->stream && !r->gone && seconds() - r->last_sent > 5) {
-        char text[64];
-        int len = snprintf(text, sizeof(text), ": read %u of %u tokens\n\n", done, n);
-        send_chunk(r, text, (size_t)len);
-    }
+    send_sign_of_life(r, done, n);
     return !r->gone && !stop_now;
 }
 
@@ -268,7 +395,13 @@ static void send_end(reply *r, const char *why, uint32_t n_prompt, uint32_t n_ne
     } else {
         sb_printf(&b, "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":%s,"
                       "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":", r->id, r->created, r->model);
-        sb_append_json_str(&b, r->answer.data, r->answer.len);
+        if (r->answer.len || !r->n_calls) sb_append_json_str(&b, r->answer.data, r->answer.len);
+        else sb_puts(&b, "null");
+        if (r->n_calls) {
+            sb_puts(&b, ",\"tool_calls\":[");
+            sb_append(&b, r->calls.data, r->calls.len);
+            sb_putc(&b, ']');
+        }
         if (r->reasoning.len) {
             sb_puts(&b, ",\"reasoning_content\":");
             sb_append_json_str(&b, r->reasoning.data, r->reasoning.len);
@@ -284,33 +417,36 @@ static void send_end(reply *r, const char *why, uint32_t n_prompt, uint32_t n_ne
 /* Writes until the model ends its answer. Returns why it stopped, or NULL if the client is gone or the
  * engine failed. */
 static const char *write_answer(server *s, chat_request *q, reply *r, muse_tokens *text, uint32_t limit) {
-    muse_reader reader = { .tok = s->tok };
-    sbuf piece;
+    muse_reader reader = { .tok = s->tok, .has_tools = q->tools != NULL };
+    sbuf piece, call;
     sb_init(&piece, 256);
-    const char *why = "length";
+    sb_init(&call, 1024);
+    const char *why = "length"; /* a call that is not complete by then is not sent */
     while (text->n < limit) {
         int32_t id = muse_engine_next(s->engine, &q->sampling, &q->random);
         if (id < 0) { why = NULL; break; }
         muse_tokens_push(text, id);
         sb_clear(&piece);
         muse_part part = muse_read_token(&reader, id, &piece);
-        if (part == MUSE_END) { why = "stop"; break; }
-        if (part == MUSE_REASONING) {
+        if (part != MUSE_CALL && call.len) {
+            send_calls(q, r, &call);
+            sb_clear(&call);
+        }
+        if (part == MUSE_END || (q->one_call && r->n_calls)) { why = r->n_calls ? "tool_calls" : "stop"; break; }
+        if (part == MUSE_CALL) {
+            sb_append(&call, piece.data, piece.len);
+        } else if (part == MUSE_REASONING) {
             sb_append(&r->reasoning, piece.data, piece.len);
             send_text(r, "reasoning_content", piece.data, piece.len);
-        } else if (part == MUSE_ANSWER) {
-            size_t from = r->answer.len;
-            sb_append(&r->answer, piece.data, piece.len);
-            if (cut_at_stop(q, &r->answer, from)) { why = "stop"; break; }
-            size_t sure = r->answer.len - maybe_stop(q, &r->answer);
-            if (sure > r->n_sent) {
-                send_text(r, "content", r->answer.data + r->n_sent, sure - r->n_sent);
-                r->n_sent = sure;
-            }
+        } else if (part == MUSE_ANSWER && !add_answer(q, r, piece.data, piece.len)) {
+            why = "stop";
+            break;
         }
+        send_sign_of_life(r, text->n, limit);
         if (r->gone || http_client_gone(r->c->fd) || stop_now) { r->gone = true; why = NULL; break; }
         if (text->n < limit && muse_engine_read(s->engine, text->id, text->n) < 0) { why = NULL; break; }
     }
+    sb_free(&call);
     sb_free(&piece);
     return why;
 }
@@ -324,7 +460,7 @@ static void chat(server *s, const client *c, const jval *req) {
         return;
     }
     muse_tokens text = { 0 };
-    muse_chat_prompt(&text, s->tok, q.messages, q.n, q.strength, NULL);
+    muse_chat_prompt(&text, s->tok, q.messages, q.n, q.tools, q.strength, NULL);
     const uint32_t n_prompt = text.n;
     if (n_prompt >= s->ctx) {
         char message[160];
@@ -344,6 +480,7 @@ static void chat(server *s, const client *c, const jval *req) {
     snprintf(r.id, sizeof(r.id), "chatcmpl-muse-%ld-%llu", r.created, (unsigned long long)s->requests);
     sb_init(&r.reasoning, 1024);
     sb_init(&r.answer, 1024);
+    sb_init(&r.calls, 256);
     if (r.stream) send_start(&r);
 
     const double start = seconds();
@@ -363,6 +500,7 @@ static void chat(server *s, const client *c, const jval *req) {
             same > 0 ? same : 0, read - start, n_new, seconds() - read, r.gone ? "the client is gone" : why ? why : "failed");
     sb_free(&r.reasoning);
     sb_free(&r.answer);
+    sb_free(&r.calls);
     sb_free(&name);
     muse_tokens_free(&text);
     free_request(&q);

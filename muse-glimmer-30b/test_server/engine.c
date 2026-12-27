@@ -2,7 +2,7 @@
  *
  * A token is one byte, or one of the control tokens below. The "model" writes what stands between the last
  * SAY( and )SAY of the prompt. In it, [self], [user], [end] and [say] stand for the parts of an answer,
- * and [wait] for a token that takes 50 ms. */
+ * [to NAME] for the start of a call, and [wait] for a token that takes 50 ms. */
 #include "muse_engine.h"
 #include "muse_tok.h"
 
@@ -67,7 +67,12 @@ static void script(muse_engine *e, const char *s, size_t n) {
                                       { "[next]", "<|eom|><|start|>assistant" }, { "[say]", " to=commentary<|message|>" } };
     size_t len = 0;
     for (size_t i = 0; i < n && len < sizeof(e->say) - 64;) {
-        int k = 0;
+        int k = 0, name = 0;
+        if (sscanf(s + i, "[to %*[a-z_]]%n", &name) == 0 && name) {
+            len += (size_t)sprintf(e->say + len, " to=%.*s<|message|>", name - 5, s + i + 4);
+            i += (size_t)name;
+            continue;
+        }
         while (k < 5 && strncmp(s + i, names[k][0], strlen(names[k][0])) != 0) k++;
         if (k < 5) len += (size_t)sprintf(e->say + len, "%s", names[k][1]), i += strlen(names[k][0]);
         else e->say[len++] = s[i++];

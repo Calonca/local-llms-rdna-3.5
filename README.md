@@ -9,7 +9,7 @@ Each model family lives in its own top-level directory with its own Makefile, ke
 | Directory | Model | Notes |
 | --- | --- | --- |
 | `qwen-35b-a3b/` | Qwen4-35B-A3B (hybrid GDN + QSA MoE, multimodal) | Custom DRM/HSA runtime, zero-spill gfx1150 kernels, paged 128K KV cache, DFlash2 speculative decoding, AVX-512 BF16 vision encoder, OpenAI-compatible HTTP server |
-| `muse-glimmer-30b/` | Muse Glimmer 1.5 30B | Server with an OpenAI-compatible API, without tool calls yet |
+| `muse-glimmer-30b/` | Muse Glimmer 1.5 30B | OpenAI-compatible HTTP server with tool calls |
 
 ## Requirements
 
