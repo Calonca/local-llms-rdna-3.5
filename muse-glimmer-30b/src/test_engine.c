@@ -223,6 +223,10 @@ static const cpu_mat *cpu_get(const cpu_model *c, int layer, const char *name) {
     return &c->t[made_find((made_model *)c->m, full) - c->m->t];
 }
 
+static uint32_t cpu_type(const cpu_model *c, int layer, const char *name) {
+    return c->m->t[cpu_get(c, layer, name) - c->t].type;
+}
+
 static float cpu_dot(const float *a, const float *b, uint32_t n) {
     float s = 0;
     #pragma omp simd reduction(+:s)
@@ -244,6 +248,24 @@ static void cpu_round(float *x, uint32_t n, uint32_t group, bool half) {
         for (uint32_t i = g; i < g + group; i++) big = fmaxf(big, fabsf(x[i]));
         float scale = half ? muse_fp16_to_f32(muse_f32_to_fp16(big / 127)) : big / 127;
         for (uint32_t i = g; i < g + group; i++) x[i] = big > 0 ? roundf(x[i] * (127 / big)) * scale : 0;
+    }
+}
+
+/* For more than 96 tokens, the engine rounds once more, to one scale per 256 inputs */
+static void cpu_round_wide(float *x, uint32_t n, uint32_t tokens) {
+    if (tokens <= 96) return;
+    for (uint32_t g = 0; g < n; g += 256) {
+        float scale[4], most = 0;
+        for (int s = 0; s < 4; s++) {
+            float big = 0;
+            for (uint32_t i = g + s * 64; i < g + s * 64 + 64; i++) big = fmaxf(big, fabsf(x[i]));
+            scale[s] = big / 127;
+            most = fmaxf(most, scale[s]);
+        }
+        for (uint32_t i = 0; i < 256 && most > 0; i++) {
+            float s = scale[i / 64], q = s > 0 ? roundf(x[g + i] / s) : 0;
+            x[g + i] = roundf(q * (s / most)) * most;
+        }
     }
 }
 
@@ -287,14 +309,16 @@ static void cpu_attention(const cpu_model *c, int l, uint32_t pos, const float *
     }
 }
 
-/* One token through all layers. out: the normalized output of the last one. */
-static void cpu_token(cpu_model *c, int32_t token, uint32_t pos, float *out) {
+/* One token through all layers. out: the normalized output of the last one.
+ * The engine reads it together with others: `tokens` at once, up to position end - 1. */
+static void cpu_token(cpu_model *c, int32_t token, uint32_t pos, float *out, uint32_t tokens, uint32_t end) {
     float res[WIDTH], x[WIDTH], cur[WIDTH], Q[4096], gate[4096], attn[4096], fg[FF], fu[FF];
     cpu_norm(res, cpu_get(c, -1, "token_embd")->w + (size_t)token * WIDTH, NULL, WIDTH, 1e-5f);
     for (int l = 0; l < LAYERS; l++) {
         float *K = c->k[l] + (size_t)pos * 256, *V = c->v[l] + (size_t)pos * 256;
         cpu_norm(x, res, cpu_get(c, l, "attn_norm")->w, WIDTH, 1e-5f);
         cpu_round(x, WIDTH, 64, false);
+        cpu_round_wide(x, WIDTH, tokens);
         cpu_mul(c, l, "attn_q", x, Q);
         cpu_mul(c, l, "attn_k", x, K);
         cpu_mul(c, l, "attn_v", x, V);
@@ -306,17 +330,27 @@ static void cpu_token(cpu_model *c, int32_t token, uint32_t pos, float *out) {
         }
         cpu_round(K, 256, 32, true);
         cpu_round(V, 256, 32, true);
+        if (tokens > 16 || (tokens > 1 && end > 256)) for (int h = 0; h < 32; h++) cpu_round(Q + h * 128, 128, 128, false);
         cpu_attention(c, l, pos, Q, gate, attn);
         cpu_round(attn, 4096, 64, false);
+        cpu_round_wide(attn, 4096, tokens);
         cpu_mul(c, l, "attn_output", attn, cur);
         cpu_norm(cur, cur, cpu_get(c, l, "post_attention_norm")->w, WIDTH, 1e-8f);
         for (int i = 0; i < WIDTH; i++) res[i] += cur[i];
         cpu_norm(x, res, cpu_get(c, l, "ffn_norm")->w, WIDTH, 1e-5f);
         cpu_round(x, WIDTH, 64, false);
+        cpu_round_wide(x, WIDTH, tokens);
         cpu_mul(c, l, "ffn_gate", x, fg);
         cpu_mul(c, l, "ffn_up", x, fu);
         for (int i = 0; i < FF; i++) fg[i] = fg[i] / (1 + expf(-fg[i])) * fu[i];
-        cpu_round(fg, FF, 64, false);
+        uint32_t gate = cpu_type(c, l, "ffn_gate"), up = cpu_type(c, l, "ffn_up");
+        if (tokens > 96 && gate == up && gate != MUSE_T_Q4_K) { /* one kernel does gate and up, with 16-bit floats */
+            for (int i = 0; i < FF; i++) fg[i] = muse_fp16_to_f32(muse_f32_to_fp16(fg[i]));
+            cpu_round(fg, FF, 256, false);
+        } else {
+            cpu_round(fg, FF, 64, false);
+            cpu_round_wide(fg, FF, tokens);
+        }
         cpu_mul(c, l, "ffn_down", fg, cur);
         cpu_norm(cur, cur, cpu_get(c, l, "post_ffw_norm")->w, WIDTH, 1e-8f);
         for (int i = 0; i < WIDTH; i++) res[i] += cur[i];
@@ -381,7 +415,7 @@ static void test_one_token(made_model *m) {
             float want[WIDTH] = { 0 }, kv[512] = { 0 };
             bool compare = pos >= parts[p].from;
             if (compare) {
-                cpu_token(c, token, pos, want);
+                cpu_token(c, token, pos, want, 1, pos + 1);
                 memcpy(kv, c->k[1] + (size_t)pos * 256, 256 * sizeof(float));
                 memcpy(kv + 256, c->v[1] + (size_t)pos * 256, 256 * sizeof(float));
             }
@@ -401,14 +435,108 @@ static void test_one_token(made_model *m) {
     muse_engine_free(e);
 }
 
+/* Pieces of 2 to 256 tokens up to position `end`, on both sides of the borders. The others only fill the
+ * memory.
+ * One value that rounds the other way changes the keys and values of layer 1 by 0.01 to 0.015, so that
+ * is allowed for the middle token of a piece. Up to 16 tokens at once, most tokens must be exact. The
+ * kernels for more tokens use 16-bit floats for the attention, and nearly always round some value the
+ * other way. */
+static void test_pieces(made_model *m, const char *label, uint32_t end) {
+    static const struct { uint32_t to, step; bool compare; } parts[] = {
+        { 2, 2, true }, { 8, 6, true }, { 15, 7, true }, { 23, 8, true }, { 32, 9, true }, { 48, 16, true }, { 65, 17, true },
+        { 161, 96, true }, { 258, 97, true }, { 266, 8, true }, { 282, 16, true }, { 299, 17, true }, { 555, 256, true }, { 2032, 256, false },
+        { 2048, 16, true }, { 2051, 3, true }, { 2151, 100, true }, { 4088, 256, false }, { 4097, 9, true }, { 4300, 203, true } };
+    static const struct { const char *name; uint32_t from, to; double limit; } sizes[] = {
+        { "2 to 16 tokens at once", 2, 16, 0.02 }, { "17 to 96", 17, 96, 0.025 }, { "97 to 256", 97, 256, 0.03 } };
+    write_model(m, 0);
+    muse_engine *e = load_model(MAX_POS);
+    if (!e) { report(label, 1, 0, "not loaded"); return; }
+    printf("%s:\n", label);
+    cpu_model *c = cpu_start(m);
+    int32_t tokens[MUSE_MAX_BATCH];
+    double worst[3] = { 0 }, inner[MUSE_MAX_BATCH], few[MAX_POS], last = 0;
+    uint32_t n_few = 0;
+    float *kv = malloc(MUSE_MAX_BATCH * 512 * sizeof(float));
+    uint32_t pos = 0;
+    for (size_t p = 0; p < sizeof(parts) / sizeof(parts[0]) && pos < end; p++) while (pos < parts[p].to) {
+        uint32_t n = parts[p].to - pos < parts[p].step ? parts[p].to - pos : parts[p].step;
+        if (n > e->max_batch) n = e->max_batch;
+        float want[WIDTH] = { 0 };
+        for (uint32_t i = 0; i < n; i++) tokens[i] = random_token();
+        for (uint32_t i = 0; i < n && parts[p].compare; i++) {
+            cpu_token(c, tokens[i], pos + i, want, n, pos + n);
+            memcpy(kv + i * 512, c->k[1] + (size_t)(pos + i) * 256, 256 * sizeof(float));
+            memcpy(kv + i * 512 + 256, c->v[1] + (size_t)(pos + i) * 256, 256 * sizeof(float));
+        }
+        bool ok = muse_forward(e, tokens, n, pos, true) == 0;
+        take_kv(c, e, pos, n);
+        if (parts[p].compare) {
+            for (uint32_t i = 0; i < n; i++)
+                inner[i] = ok ? fmax(difference(c->k[1] + (size_t)(pos + i) * 256, kv + i * 512, 256),
+                                     difference(c->v[1] + (size_t)(pos + i) * 256, kv + i * 512 + 256, 256)) : INFINITY;
+            if (n <= 16) { memcpy(few + n_few, inner, n * sizeof(double)); n_few += n; }
+            qsort(inner, n, sizeof(double), by_size);
+            for (int s = 0; s < 3; s++) if (n >= sizes[s].from && n <= sizes[s].to && !(inner[n / 2] <= worst[s])) worst[s] = inner[n / 2];
+            double d = ok ? difference(e->out, want, WIDTH) : INFINITY;
+            if (!(d <= last)) last = d;
+        }
+        pos += n;
+    }
+    qsort(few, n_few, sizeof(double), by_size);
+    report("2 to 16 tokens at once, together", few[n_few / 2], 1e-4, "middle, layer 1");
+    for (int s = 0; s < 3; s++) if (e->max_batch >= sizes[s].from) report(sizes[s].name, worst[s], sizes[s].limit, "worst piece, layer 1");
+    report("last output", last, 0.2, "largest difference");
+    free(kv);
+    cpu_free(c);
+    muse_engine_free(e);
+}
+
+/* A text that starts like the one before: only the rest is calculated, with the same result. The
+ * texts part at a multiple of 256, so that both ways use the same pieces. */
+static void test_reuse(made_model *m) {
+    static const struct { const char *name; uint32_t first, same, second; int want; } cases[] = {
+        { "same start is reused", 300, 256, 400, 256 }, { "the same text again", 257, 257, 257, 256 },
+        { "still in the ring", 4500, 2560, 2600, 2560 }, { "not in the ring any more", 4500, 2304, 2400, 0 } };
+    write_model(m, 0);
+    muse_engine *e = load_model(6000), *fresh = load_model(6000);
+    int32_t a[4500], b[4500];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]) && e && fresh; i++) {
+        for (int t = 0; t < 4500; t++) { a[t] = random_token(); b[t] = (uint32_t)t < cases[i].same ? a[t] : (a[t] + 1) % VOCAB; }
+        fresh->pos = fresh->oldest = 0; /* forget the last text */
+        int ok = muse_engine_read(e, a, cases[i].first) >= 0 && muse_engine_read(e, b, cases[i].second) == cases[i].want &&
+                 muse_engine_read(fresh, b, cases[i].second) == 0;
+        report(cases[i].name, !ok || memcmp(e->out, fresh->out, WIDTH * sizeof(float)) != 0, 0, "different");
+    }
+    if (!e || !fresh) report("loading the model", 1, 0, "failed");
+    else report("text longer than the context", muse_engine_read(e, a, 6001) != -1, 0, "not refused");
+    muse_engine_free(e);
+    muse_engine_free(fresh);
+}
+
+static void change_format(made_model *m, const char *name, uint32_t type) {
+    made_tensor *t = made_find(m, name);
+    t->type = type;
+    made_fill(t);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--hsaco")) hsaco = argv[2];
     made_model *m = make_model();
     test_load(m);
     test_refused(m);
+    test_pieces(m, "many tokens at once", 4300);
+    test_reuse(m);
     test_one_token(m);
     for (int l = 0; l < LAYERS; l++) m->window[l] = !m->window[l];
     test_one_token(m);
+    /* gate and up differ, then formats without a kernel for many tokens */
+    change_format(m, "blk.0.ffn_up.weight", MUSE_T_IQ3_S);
+    change_format(m, "blk.1.ffn_up.weight", MUSE_T_Q4_K);
+    test_pieces(m, "gate and up in different formats", 4300);
+    change_format(m, "blk.0.attn_v.weight", MUSE_T_Q8_0);
+    change_format(m, "blk.0.ffn_gate.weight", MUSE_T_Q3_K);
+    change_format(m, "blk.2.attn_output.weight", MUSE_T_IQ4_XS);
+    test_pieces(m, "formats without a kernel for many tokens", 299);
     free_model(m);
     unlink(model_path);
     unlink(q1f_path);

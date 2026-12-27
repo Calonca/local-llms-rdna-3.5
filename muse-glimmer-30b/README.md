@@ -2,7 +2,7 @@
 
 This folder will hold an engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. It arrives in small parts. **It cannot run the model yet.**
 
-What is here now: the code that reads the model file, the tokenizer, a small program that shows both, the kernels for the graphics card, and the parts of the engine that load a model and run its layers for one token, each with a test.
+What is here now: the code that reads the model file, the tokenizer, a small program that shows both, the kernels for the graphics card, and the parts of the engine that load a model and run its layers, each with a test.
 
 `make` also compiles the kernels, so it needs `clang`, `ld.lld` and `llvm-readelf`. The small program alone needs only a C compiler: `make build/muse_info`.
 
@@ -34,6 +34,8 @@ build/muse_info Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf "<|start|>user<|message|>He
 
 The test then writes a small made-up model to `build/`, with four layers and a small vocabulary, and runs the engine with it.
 
+Matrices in five formats have fast kernels for prompts: IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S and Q4_K. The engine also accepts matrices in Q3_K, IQ2_XS, Q2_K, Q2_0, IQ1_S, IQ1_M, IQ4_XS and Q8_0, but reads prompts with them token by token, which is slow.
+
 Unlike the Qwen engine, this one reads the GGUF directly, without a packing step.
 
 | File | What it does |
@@ -42,7 +44,7 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 | `src/muse_tok.c` | cuts text into pieces the way Muse expects, and knows its special tokens |
 | `src/muse_info.c` | prints the contents of a model file, or the tokens of a text |
 | `src/muse_load.c` | loads a model into graphics memory |
-| `src/muse_forward.c` | runs the layers of the model, for now one token at a time |
+| `src/muse_forward.c` | runs the layers of the model, for up to 256 tokens at once |
 | `src/test_kernels.c` | compares the kernels with the CPU |
 | `src/test_engine.c` | writes a small made-up model and tests the engine with it |
 | `kernels/gemv_decode.cl` | a matrix times the inputs of one token, for IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, Q4_K and Q3_K |

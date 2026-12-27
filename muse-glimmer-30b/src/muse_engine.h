@@ -17,4 +17,8 @@ typedef struct {
 muse_engine *muse_engine_load(const muse_load_opts *opts);
 void         muse_engine_free(muse_engine *e);
 
+/* Reads a text of n tokens. tokens is always the whole text: the start that is the same as last time
+ * is not calculated again. Returns the number of tokens that were reused, or -1 with a message. */
+int muse_engine_read(muse_engine *e, const int32_t *tokens, uint32_t n);
+
 #endif /* MUSE_ENGINE_H */
