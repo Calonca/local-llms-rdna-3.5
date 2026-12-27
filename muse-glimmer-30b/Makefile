@@ -12,7 +12,7 @@ READELF   ?= llvm-readelf
 
 .PHONY: all clean kernels verify-spills test
 
-all: build/muse_info kernels verify-spills build/test_kernels
+all: build/muse_info kernels verify-spills build/test_kernels build/test_engine
 
 build:
 	mkdir -p build
@@ -36,12 +36,19 @@ verify-spills: build/muse_kernels.hsaco
 
 TEST_SRCS := src/test_kernels.c src/muse_gguf.c $(COMMON)/drm_rt.c $(COMMON)/hsa_rt.c
 
-build/test_kernels: $(TEST_SRCS) src/muse_gguf.h $(COMMON)/hsa_rt.h $(COMMON)/iq_tables.h | build
+build/test_kernels: $(TEST_SRCS) src/test_common.h src/muse_gguf.h $(COMMON)/hsa_rt.h $(COMMON)/iq_tables.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(TEST_SRCS) -o $@ -lm -ldl -lpthread
 
-# Runs the kernels on the graphics card, without a model file
-test: build/muse_kernels.hsaco verify-spills build/test_kernels
+ENGINE_SRCS := src/muse_load.c src/muse_gguf.c $(COMMON)/drm_rt.c $(COMMON)/hsa_rt.c
+ENGINE_HDRS := src/muse_engine.h src/muse_engine_int.h src/muse_gguf.h $(COMMON)/hsa_rt.h $(COMMON)/iq_tables.h
+
+build/test_engine: src/test_engine.c src/test_common.h $(ENGINE_SRCS) $(ENGINE_HDRS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) src/test_engine.c $(ENGINE_SRCS) -o $@ -lm -ldl -lpthread
+
+# Runs the kernels and the engine on the graphics card, without a model file
+test: build/muse_kernels.hsaco verify-spills build/test_kernels build/test_engine
 	build/test_kernels
+	build/test_engine
 
 clean:
 	rm -rf build
