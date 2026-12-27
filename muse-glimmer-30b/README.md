@@ -1,8 +1,10 @@
 # Muse Glimmer 1.5 30B
 
-An engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. `build/muse_run` answers one prompt. A server and faster writing with a draft model are not here yet.
+An engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. `build/muse_run` answers one prompt, and `build/muse_server` is a server for chat programs. Tool calls and faster writing with a draft model are not here yet.
 
-The model file is `Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf` (10.7 GB) from [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF). It needs about 10 GB of free memory to run. On a Radeon 890M, a token takes about 112 ms, which is about 9 tokens per second.
+The model file is `Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf` (10.7 GB) from [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF). On a Radeon 890M, it writes a token in about 110 to 135 ms, which is 7 to 9 tokens per second, and reads a long prompt at about 160 tokens per second.
+
+To start, it needs about 12.3 GB of free memory: 11.2 GB for the model and a context of 32768 tokens, and 1.1 GB that stays free for other programs. This counts the free part of the memory reserved for the graphics card, without 512 MB for the desktop, and the available system memory together. If there is less, it says so and does not start.
 
 `make` also compiles the kernels, so it needs `clang`, `ld.lld` and `llvm-readelf`.
 
@@ -12,6 +14,26 @@ build/muse_run Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf "Why is the sky blue?"
 ```
 
 The first run writes a small file next to the model, with 1 bit per weight of the output matrix. The model reasons before it answers. `--effort low`, `medium`, `high` or `xhigh` sets how much, and `--reasoning` prints it. `low` is the default here; the model's own default is `xhigh`. `build/muse_run` without a prompt lists all options.
+
+## Server
+
+```bash
+build/muse_server Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf
+```
+
+It listens on `http://127.0.0.1:9932/v1` and understands the requests of the OpenAI chat API: `/v1/chat/completions`, with and without streaming, and `/v1/models`. `/health` answers once the model is loaded.
+
+- The reasoning comes separately from the answer, in `reasoning_content`. `reasoning_effort` can be `low` (default), `medium`, `high` or `xhigh`.
+- It uses `max_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `seed` and `stop` of a request. It refuses tools, pictures and JSON formats.
+- It answers one request at a time. Others wait. When a client closes the connection, the server stops writing for it.
+- The start of a conversation that it has already read is not read again. After an answer of more than about 2000 tokens it can have to read everything again.
+- Only programs on the same computer can use it, and only web pages that come from it.
+
+A conversation has room for 32768 tokens, `--ctx` changes that up to 131072. Every 2048 tokens take 14.5 MB more. The largest context needs 0.7 GB more than the default one. Results were compared with a second calculation up to 4400 tokens only. `build/muse_server` without a model lists all options.
+
+`make test-server` tests the server with a stand-in for the engine, so without a graphics card and a model file.
+
+## Model files
 
 `build/muse_info` shows what a model file contains. It needs only a C compiler: `make build/muse_info`.
 
@@ -38,6 +60,8 @@ With a text after the file name, it prints the tokens of that text:
 build/muse_info Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf "<|start|>user<|message|>Hello"
 ```
 
+## Tests
+
 `make test` runs the kernels on the graphics card with made-up inputs and matrices, and compares the results with the same calculation on the CPU. It needs a `gfx1150` card and no model file. `build/test_kernels --model file.gguf` takes the matrices from a model file instead. It reads one matrix per format, never the whole model.
 
 The test then writes a small made-up model to `build/`, with four layers and a small vocabulary, and runs the engine with it.
@@ -60,6 +84,8 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 | `src/muse_gguf.c` | reads the GGUF header, loads tensors, turns weights into floats on the CPU, makes the 1-bit copy of the output matrix |
 | `src/muse_tok.c` | cuts text into pieces the way Muse expects, and knows its special tokens |
 | `src/muse_run.c` | answers one prompt |
+| `src/muse_server.c` | the server |
+| `src/muse_chat.c` | turns a conversation into tokens, and splits what the model writes into reasoning and answer |
 | `src/muse_info.c` | prints the contents of a model file, or the tokens of a text |
 | `src/muse_load.c` | loads a model into graphics memory |
 | `src/muse_forward.c` | runs the layers of the model, for up to 256 tokens at once |

@@ -185,3 +185,9 @@ bool read_http_request(int fd, char *method, size_t mcap, char *path, size_t pca
     sb_free(&raw);
     return true;
 }
+
+bool http_client_gone(int fd) {
+    char c;
+    ssize_t n = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}

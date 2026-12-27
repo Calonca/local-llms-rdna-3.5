@@ -96,6 +96,9 @@ struct muse_engine {
     muse_work work[32];
     int       n_work;
 
+    bool    (*go_on)(void *arg, uint32_t done, uint32_t n); /* see muse_engine_while_reading */
+    void     *go_on_arg;
+
     /* The text so far */
     int32_t  *tokens;
     uint32_t  pos;    /* tokens with stored keys and values */

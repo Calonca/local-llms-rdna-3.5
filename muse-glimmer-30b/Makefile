@@ -10,9 +10,9 @@ CLANG_GPU ?= clang
 LLD_GPU   ?= $(shell command -v ld.lld >/dev/null 2>&1 && echo ld.lld || echo "zig ld.lld")
 READELF   ?= llvm-readelf
 
-.PHONY: all clean kernels verify-spills test test-cpu
+.PHONY: all clean kernels verify-spills test test-cpu test-server
 
-all: build/muse_info build/muse_run kernels verify-spills build/test_kernels build/test_engine
+all: build/muse_info build/muse_run build/muse_server kernels verify-spills build/test_kernels build/test_engine
 
 build:
 	mkdir -p build
@@ -45,8 +45,14 @@ ENGINE_HDRS := src/muse_engine.h src/muse_engine_int.h src/muse_gguf.h $(COMMON)
 build/test_engine: src/test_engine.c src/test_common.h $(ENGINE_SRCS) $(ENGINE_HDRS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/test_engine.c $(ENGINE_SRCS) -o $@ -lm -ldl -lpthread
 
-build/muse_run: src/muse_run.c $(ENGINE_SRCS) $(ENGINE_HDRS) src/muse_tok.c $(COMMON)/bpe_tokenizer.c $(INFO_HDRS) | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) src/muse_run.c src/muse_tok.c $(COMMON)/bpe_tokenizer.c $(ENGINE_SRCS) -o $@ -lm -ldl -lpthread
+CHAT_SRCS := src/muse_chat.c src/muse_tok.c $(COMMON)/bpe_tokenizer.c $(COMMON)/json.c
+CHAT_HDRS := src/muse_chat.h $(INFO_HDRS) $(COMMON)/json.h
+
+build/muse_run: src/muse_run.c $(CHAT_SRCS) $(CHAT_HDRS) $(ENGINE_SRCS) $(ENGINE_HDRS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) src/muse_run.c $(CHAT_SRCS) $(ENGINE_SRCS) -o $@ -lm -ldl -lpthread
+
+build/muse_server: src/muse_server.c $(COMMON)/http.c $(COMMON)/http.h $(CHAT_SRCS) $(CHAT_HDRS) $(ENGINE_SRCS) $(ENGINE_HDRS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) src/muse_server.c $(COMMON)/http.c $(CHAT_SRCS) $(ENGINE_SRCS) -o $@ -lm -ldl -lpthread
 
 # Runs the kernels and the engine on the graphics card, without a model file
 test: build/muse_kernels.hsaco verify-spills build/test_kernels build/test_engine
@@ -84,6 +90,14 @@ build/cpu/test_engine: src/test_engine.c src/test_common.h $(CPU_ENGINE) $(ENGIN
 test-cpu: build/cpu/test_kernels build/cpu/test_engine
 	build/cpu/test_kernels
 	build/cpu/test_engine --short
+
+# The server with a stand-in for the engine, so without a graphics card or a model file, and with a check
+# of every memory access
+build/test_server: src/muse_server.c src/muse_chat.c test_server/engine.c $(COMMON)/http.c $(COMMON)/json.c src/muse_chat.h src/muse_engine.h src/muse_tok.h $(COMMON)/http.h $(COMMON)/json.h | build
+	$(CLANG_GPU) $(CPPFLAGS) -g -O1 -fsanitize=address,undefined -Wall -Wextra $(filter %.c,$^) -o $@
+
+test-server: build/test_server
+	python3 test_server/test_server.py build/test_server
 
 clean:
 	rm -rf build

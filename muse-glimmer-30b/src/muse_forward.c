@@ -132,6 +132,11 @@ int muse_forward(muse_engine *e, const int32_t *tokens, uint32_t n, uint32_t pos
     return 0;
 }
 
+void muse_engine_while_reading(muse_engine *e, bool (*go_on)(void *arg, uint32_t done, uint32_t n), void *arg) {
+    e->go_on = go_on;
+    e->go_on_arg = arg;
+}
+
 int muse_engine_read(muse_engine *e, const int32_t *tokens, uint32_t n) {
     if (n == 0 || n > e->max_ctx) { fprintf(stderr, "[muse] cannot read %u tokens, the most is %u\n", n, e->max_ctx); return -1; }
     /* At least the last token is read again, for the output */
@@ -147,6 +152,7 @@ int muse_engine_read(muse_engine *e, const int32_t *tokens, uint32_t n) {
         memcpy(e->tokens + e->pos, tokens + e->pos, k * sizeof(int32_t));
         e->pos += k;
         if (e->pos > MUSE_RING && e->pos - MUSE_RING > e->oldest) e->oldest = e->pos - MUSE_RING;
+        if (e->pos < n && e->go_on && !e->go_on(e->go_on_arg, e->pos, n)) return -2;
     }
     return (int)same;
 }
