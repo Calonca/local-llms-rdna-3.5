@@ -36,6 +36,16 @@ static bool find_kernels(muse_engine *e) {
         e->k_one[t] = find_kernel(e, "dense_gemv_", formats[i].name, &ok);
         if (formats[i].ffn) e->k_ffn_one[t] = find_kernel(e, "ffn_gu_silu_q8_", formats[i].name, &ok);
     }
+    static const char *attention[ATTN_KINDS] = { "gated_q8", "splitk" };
+    for (int i = 0; i < ATTN_KINDS; i++) {
+        e->k_window[i] = find_kernel(e, "flash_attn_swa_", attention[i], &ok);
+        e->k_global[i] = find_kernel(e, "flash_attn_global_", attention[i], &ok);
+    }
+    e->k_embed      = find_kernel(e, "embed_rms_norm_q8", "", &ok);
+    e->k_store_kv   = find_kernel(e, "qk_norm_rope_kv_q8", "", &ok);
+    e->k_join_parts = find_kernel(e, "flash_attn_splitk_reduce_gated_q8", "", &ok);
+    e->k_add_norm   = find_kernel(e, "post_norm_add_pre_norm_q8", "", &ok);
+    e->k_silu_mul   = find_kernel(e, "silu_mul_quant_q8", "", &ok);
     return ok;
 }
 
@@ -156,7 +166,7 @@ static bool alloc_work(muse_engine *e) {
            (e->K = alloc(e, B * kv * F)) && (e->V = alloc(e, B * kv * F)) &&
            (e->ffn_gate = alloc(e, B * ff * F)) && (e->ffn_up = alloc(e, B * ff * F)) &&
            (e->part_o = alloc(e, 16 * 32 * MUSE_MAX_PARTS * 128 * F)) &&
-           (e->part_ml = alloc(e, 16 * 32 * MUSE_MAX_PARTS * 2 * F)) && muse_reserve(e, 1) == 0;
+           (e->part_ml = alloc(e, 16 * 32 * MUSE_MAX_PARTS * 2 * F)) && (e->out = drm_rt_alloc_fine(&e->rt, D * F)) && muse_reserve(e, 1) == 0;
 }
 
 static bool load_all(muse_engine *e, const muse_load_opts *opts) {

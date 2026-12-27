@@ -3,6 +3,7 @@
 #include "muse_engine_int.h"
 #include "test_common.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -180,11 +181,234 @@ static void test_refused(made_model *m) {
     m->width = WIDTH;
 }
 
+/* ---------------- The same model on the CPU ---------------- */
+
+typedef struct { float *w; uint32_t N, K; } cpu_mat;
+
+typedef struct {
+    const made_model *m;
+    cpu_mat t[TENSORS];
+    float *k[LAYERS], *v[LAYERS]; /* stored keys and values: [MAX_POS][2][128] */
+} cpu_model;
+
+enum { MAX_POS = 4400 };
+
+static cpu_model *cpu_start(const made_model *m) {
+    cpu_model *c = calloc(1, sizeof(*c));
+    c->m = m;
+    for (int i = 0; i < TENSORS; i++) {
+        const made_tensor *t = &m->t[i];
+        size_t row = muse_ggml_row_bytes(t->type, t->K);
+        c->t[i] = (cpu_mat){ malloc((size_t)t->N * t->K * sizeof(float)), t->N, t->K };
+        for (uint32_t r = 0; r < t->N; r++) muse_dequant_row(t->type, t->data + r * row, c->t[i].w + (size_t)r * t->K, t->K);
+    }
+    for (int l = 0; l < LAYERS; l++) {
+        c->k[l] = malloc(MAX_POS * 256 * sizeof(float));
+        c->v[l] = malloc(MAX_POS * 256 * sizeof(float));
+    }
+    return c;
+}
+
+static void cpu_free(cpu_model *c) {
+    for (int i = 0; i < TENSORS; i++) free(c->t[i].w);
+    for (int l = 0; l < LAYERS; l++) { free(c->k[l]); free(c->v[l]); }
+    free(c);
+}
+
+/* Weights of one layer; layer -1 for the others */
+static const cpu_mat *cpu_get(const cpu_model *c, int layer, const char *name) {
+    char full[64];
+    if (layer < 0) snprintf(full, sizeof(full), "%s.weight", name);
+    else snprintf(full, sizeof(full), "blk.%d.%s.weight", layer, name);
+    return &c->t[made_find((made_model *)c->m, full) - c->m->t];
+}
+
+static float cpu_dot(const float *a, const float *b, uint32_t n) {
+    float s = 0;
+    #pragma omp simd reduction(+:s)
+    for (uint32_t i = 0; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+
+static void cpu_mul(const cpu_model *c, int layer, const char *name, const float *x, float *y) {
+    const cpu_mat *m = cpu_get(c, layer, name);
+    #pragma omp parallel for
+    for (uint32_t r = 0; r < m->N; r++) y[r] = cpu_dot(m->w + (size_t)r * m->K, x, m->K);
+}
+
+/* The engine rounds the inputs of every matrix to 8 bits, with one scale per group. half: the scale
+ * is a 16-bit float. */
+static void cpu_round(float *x, uint32_t n, uint32_t group, bool half) {
+    for (uint32_t g = 0; g < n; g += group) {
+        float big = 0;
+        for (uint32_t i = g; i < g + group; i++) big = fmaxf(big, fabsf(x[i]));
+        float scale = half ? muse_fp16_to_f32(muse_f32_to_fp16(big / 127)) : big / 127;
+        for (uint32_t i = g; i < g + group; i++) x[i] = big > 0 ? roundf(x[i] * (127 / big)) * scale : 0;
+    }
+}
+
+static void cpu_norm(float *out, const float *x, const float *w, uint32_t n, float eps) {
+    double sq = 0;
+    for (uint32_t i = 0; i < n; i++) sq += (double)x[i] * x[i];
+    float inv = (float)(1 / sqrt(sq / n + eps));
+    for (uint32_t i = 0; i < n; i++) out[i] = x[i] * inv * (w ? w[i] : 1);
+}
+
+/* Turns pairs of values by an angle that grows with the position. The angle, in full turns, is worked
+ * out in 32-bit floats as in kernels/norms.cl: exact angles differ by up to 5e-4 near position 4096,
+ * which would hide small mistakes. */
+static void cpu_rope(float *x, uint32_t pos) {
+    for (int i = 0; i < 128; i += 2) {
+        float turns = (float)pos * exp2f(-((float)i / 128) * log2f(500000)) * 0.15915494309189535f;
+        double a = 2 * M_PI * (turns - floorf(turns)), u = x[i], v = x[i + 1];
+        x[i] = (float)(u * cos(a) - v * sin(a));
+        x[i + 1] = (float)(u * sin(a) + v * cos(a));
+    }
+}
+
+static void cpu_attention(const cpu_model *c, int l, uint32_t pos, const float *Q, const float *gate, float *out) {
+    uint32_t first = c->m->window[l] && pos >= 2047 ? pos - 2047 : 0, n = pos + 1 - first;
+    #pragma omp parallel for
+    for (int h = 0; h < 32; h++) {
+        float *score = malloc(n * sizeof(float)), best = -INFINITY, sum[128] = { 0 };
+        double total = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            score[i] = cpu_dot(Q + h * 128, c->k[l] + ((size_t)(first + i) * 2 + h / 16) * 128, 128) / sqrtf(128);
+            best = fmaxf(best, score[i]);
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            float w = expf(score[i] - best);
+            const float *v = c->v[l] + ((size_t)(first + i) * 2 + h / 16) * 128;
+            total += w;
+            for (int j = 0; j < 128; j++) sum[j] += w * v[j];
+        }
+        for (int j = 0; j < 128; j++) out[h * 128 + j] = (float)(sum[j] / total) / (1 + expf(-gate[h * 128 + j]));
+        free(score);
+    }
+}
+
+/* One token through all layers. out: the normalized output of the last one. */
+static void cpu_token(cpu_model *c, int32_t token, uint32_t pos, float *out) {
+    float res[WIDTH], x[WIDTH], cur[WIDTH], Q[4096], gate[4096], attn[4096], fg[FF], fu[FF];
+    cpu_norm(res, cpu_get(c, -1, "token_embd")->w + (size_t)token * WIDTH, NULL, WIDTH, 1e-5f);
+    for (int l = 0; l < LAYERS; l++) {
+        float *K = c->k[l] + (size_t)pos * 256, *V = c->v[l] + (size_t)pos * 256;
+        cpu_norm(x, res, cpu_get(c, l, "attn_norm")->w, WIDTH, 1e-5f);
+        cpu_round(x, WIDTH, 64, false);
+        cpu_mul(c, l, "attn_q", x, Q);
+        cpu_mul(c, l, "attn_k", x, K);
+        cpu_mul(c, l, "attn_v", x, V);
+        cpu_mul(c, l, "attn_gate", x, gate);
+        for (int h = 0; h < 34; h++) {
+            float *head = h < 32 ? Q + h * 128 : K + (h - 32) * 128;
+            cpu_norm(head, head, cpu_get(c, l, h < 32 ? "attn_q_norm" : "attn_k_norm")->w, 128, 1e-5f);
+            if (c->m->window[l]) cpu_rope(head, pos);
+        }
+        cpu_round(K, 256, 32, true);
+        cpu_round(V, 256, 32, true);
+        cpu_attention(c, l, pos, Q, gate, attn);
+        cpu_round(attn, 4096, 64, false);
+        cpu_mul(c, l, "attn_output", attn, cur);
+        cpu_norm(cur, cur, cpu_get(c, l, "post_attention_norm")->w, WIDTH, 1e-8f);
+        for (int i = 0; i < WIDTH; i++) res[i] += cur[i];
+        cpu_norm(x, res, cpu_get(c, l, "ffn_norm")->w, WIDTH, 1e-5f);
+        cpu_round(x, WIDTH, 64, false);
+        cpu_mul(c, l, "ffn_gate", x, fg);
+        cpu_mul(c, l, "ffn_up", x, fu);
+        for (int i = 0; i < FF; i++) fg[i] = fg[i] / (1 + expf(-fg[i])) * fu[i];
+        cpu_round(fg, FF, 64, false);
+        cpu_mul(c, l, "ffn_down", fg, cur);
+        cpu_norm(cur, cur, cpu_get(c, l, "post_ffw_norm")->w, WIDTH, 1e-8f);
+        for (int i = 0; i < WIDTH; i++) res[i] += cur[i];
+    }
+    cpu_norm(out, res, cpu_get(c, -1, "output_norm")->w, WIDTH, 1e-5f);
+}
+
+static int32_t random_token(void) { return (int32_t)((rnd() + 1) * 0.4999f * VOCAB); }
+
+/* Typical size of the difference, relative to the typical size of the values */
+static double difference(const float *got, const float *want, uint32_t n) {
+    double e = 0, sq = 0;
+    for (uint32_t i = 0; i < n; i++) { e += pow(got[i] - want[i], 2); sq += pow(want[i], 2); }
+    return isfinite(e) ? sqrt(e / sq) : INFINITY;
+}
+
+/* Replaces the CPU's keys and values of n tokens with those that the engine stored */
+static void take_kv(cpu_model *c, const muse_engine *e, uint32_t pos, uint32_t n) {
+    for (int l = 0; l < LAYERS; l++) {
+        const muse_layer *L = &e->layers[l];
+        for (uint32_t p = pos; p < pos + n; p++) {
+            const uint8_t *b = L->window ? e->ring + (size_t)L->slot * MUSE_RING_LAYER
+                                         : (const uint8_t *)(uintptr_t)e->pages[p / MUSE_PAGE] + (size_t)L->slot * MUSE_PAGE_LAYER;
+            size_t row = p % (L->window ? MUSE_RING : MUSE_PAGE), rows = L->window ? MUSE_RING : MUSE_PAGE;
+            /* per layer: keys, values, scales of the keys, scales of the values */
+            const int8_t *k = (const int8_t *)b + row * 256, *v = k + rows * 256;
+            const uint16_t *ks = (const uint16_t *)(b + rows * 512) + row * 8, *vs = ks + rows * 8;
+            for (int i = 0; i < 256; i++) {
+                c->k[l][(size_t)p * 256 + i] = k[i] * muse_fp16_to_f32(ks[i / 32]);
+                c->v[l][(size_t)p * 256 + i] = v[i] * muse_fp16_to_f32(vs[i / 32]);
+            }
+        }
+    }
+}
+
+static int by_size(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+/* Compares single tokens with the CPU, at the start, where the attention goes over to parts (256), at
+ * the end of the window and of a page (2048), and at the end of the ring (4096).
+ *
+ * Both sides round to 8 bits many times. A tiny difference sometimes rounds one value the other way,
+ * and through the next layers that grows to about 5 percent. So the last output says little about a
+ * small mistake. The keys and values of layer 1 come before that: they depend on the attention of
+ * layer 0, and one key too many or too few there changes them clearly.
+ * In the first model, layer 0 has a window. In the second one, it sees all tokens. */
+static void test_one_token(made_model *m) {
+    static const struct { uint32_t from, to; const char *name; } parts[] = {
+        { 0, 64, "tokens 0 to 63" }, { 240, 304, "tokens 240 to 303" }, { 2030, 2094, "tokens 2030 to 2093" },
+        { 4078, 4142, "tokens 4078 to 4141" } };
+    write_model(m, 0);
+    muse_engine *e = load_model(MAX_POS);
+    if (!e) { report("loading the model", 1, 0, "failed"); return; }
+    cpu_model *c = cpu_start(m);
+    printf("layer 0 sees %s:\n", m->window[0] ? "2048 tokens" : "all tokens");
+    for (uint32_t p = 0, pos = 0; p < 4; p++) {
+        double inner[64], last[64];
+        for (; pos < parts[p].to; pos++) {
+            int32_t token = random_token();
+            float want[WIDTH] = { 0 }, kv[512] = { 0 };
+            bool compare = pos >= parts[p].from;
+            if (compare) {
+                cpu_token(c, token, pos, want);
+                memcpy(kv, c->k[1] + (size_t)pos * 256, 256 * sizeof(float));
+                memcpy(kv + 256, c->v[1] + (size_t)pos * 256, 256 * sizeof(float));
+            }
+            bool ok = muse_forward(e, &token, 1, pos, true) == 0;
+            take_kv(c, e, pos, 1);
+            if (!compare) continue;
+            uint32_t i = pos - parts[p].from;
+            inner[i] = ok ? fmax(difference(c->k[1] + (size_t)pos * 256, kv, 256), difference(c->v[1] + (size_t)pos * 256, kv + 256, 256)) : INFINITY;
+            last[i] = ok ? difference(e->out, want, WIDTH) : INFINITY;
+        }
+        qsort(inner, 64, sizeof(double), by_size);
+        qsort(last, 64, sizeof(double), by_size);
+        report(parts[p].name, inner[32], 1e-4, "middle, layer 1");
+        report("", last[32], 0.02, "middle, last output");
+    }
+    cpu_free(c);
+    muse_engine_free(e);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--hsaco")) hsaco = argv[2];
     made_model *m = make_model();
     test_load(m);
     test_refused(m);
+    test_one_token(m);
+    for (int l = 0; l < LAYERS; l++) m->window[l] = !m->window[l];
+    test_one_token(m);
     free_model(m);
     unlink(model_path);
     unlink(q1f_path);
