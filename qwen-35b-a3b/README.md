@@ -70,6 +70,14 @@ Q4_BACKEND=drm Q4_DF_TREE=2 Q4_DRAFT_Q1F=1 Q4_DRAFT_VOCAB=65536 \
 
 With `--lazy --idle-unload 60`, the server listens in standby at 0 MiB GPU memory, loads on the first `POST /v1/chat/completions` (~8 s), and frees all GPU/RAM allocations 60 seconds after the last completed request. Omit `--lazy` or pass `--idle-unload 0` to keep weights resident.
 
+Who may use the server:
+
+- Programs on this computer, such as coding agents and `curl`: always.
+- Pages in a browser: only pages from this computer (`localhost`, `127.0.0.1`, `[::1]` or the `--host` address, any port), browser extensions, and desktop apps with their own scheme (`app://`). Other websites, and pages opened as a file, get error 403.
+- With `--host` you can choose another address than `127.0.0.1`, so that other computers can use the server too. There is no password. Other websites are still refused, but the server then accepts any host name in the address.
+
+Images are sent as `data:` URLs. With `--allow-local-images`, a request can also name an image file on this computer (`file:///path/image.png`). It is off by default, because everyone who may use the server could then have your image files described.
+
 Useful environment variables:
 
 - `Q4_BACKEND=drm|hsa` — select DRM PM4 (default) or HSA fallback

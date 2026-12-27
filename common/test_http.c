@@ -1,4 +1,4 @@
-/* Broken, oversized and cut-off requests for http.c and json.c. Built with the address sanitizer. */
+/* Broken, oversized, cut-off and refused requests for http.c and json.c. Built with the address sanitizer. */
 #include "http.h"
 
 #include <pthread.h>
@@ -32,13 +32,13 @@ static void *send_pieces(void *arg) {
 }
 
 /* Sends the bytes in pieces and closes that side. body gets what the reader made of it. */
-static bool request(const char *data, size_t n, size_t piece, char method[16], char path[256], sbuf *body) {
+static bool request(const char *data, size_t n, size_t piece, char method[16], char path[256], sbuf *body, http_from *from) {
     int fd[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd) != 0) { perror("socketpair"); exit(1); }
     sender s = { fd[1], data, n, piece };
     pthread_t t;
     pthread_create(&t, NULL, send_pieces, &s);
-    bool ok = read_http_request(fd[0], method, 16, path, 256, body);
+    bool ok = read_http_request(fd[0], method, 16, path, 256, body, from);
     close(fd[0]);
     pthread_join(t, NULL);
     close(fd[1]);
@@ -52,9 +52,10 @@ static void test_request(const char *name, const char *data, size_t n, const cha
     for (int i = 0; i < 3; i++) {
         if (n > 100000 && pieces[i] < 100) continue;
         char method[16] = "", path[256] = "";
+        http_from from;
         sbuf body;
         sb_init(&body, 16);
-        bool ok = request(data, n, pieces[i], method, path, &body);
+        bool ok = request(data, n, pieces[i], method, path, &body, &from);
         good = good && ok == (want != NULL);
         if (ok && want) good = good && body.len == want_n && memcmp(body.data, want, want_n) == 0 && body.data[body.len] == 0;
         sb_free(&body);
@@ -106,7 +107,8 @@ static void test_large(const char *name, const char *start, size_t size, bool ch
     }
     if (chunks) sb_puts(&r, "0\r\n\r\n");
     char method[16], path[256];
-    bool ok = request(r.data, r.len, SIZE_MAX, method, path, &body);
+    http_from from;
+    bool ok = request(r.data, r.len, SIZE_MAX, method, path, &body, &from);
     check(name, ok == accept && (!ok || body.len == size));
     sb_free(&r);
     sb_free(&body);
@@ -114,19 +116,98 @@ static void test_large(const char *name, const char *start, size_t size, bool ch
 
 static void test_path(void) {
     char method[16], path[256];
+    http_from from;
     sbuf body, r;
     sb_init(&body, 16);
     sb_init(&r, 1024);
-    bool ok = request("GET /v1/models?a=b HTTP/1.1\r\n\r\n", 32, 3, method, path, &body);
+    bool ok = request("GET /v1/models?a=b HTTP/1.1\r\n\r\n", 32, 3, method, path, &body, &from);
     check("method and path", ok && !strcmp(method, "GET") && !strcmp(path, "/v1/models"));
     for (int i = 0; i < 300; i++) sb_puts(&r, "LONG");
     sb_puts(&r, " /");
     for (int i = 0; i < 300; i++) sb_puts(&r, "long");
     sb_puts(&r, " HTTP/1.1\r\n\r\n");
-    ok = request(r.data, r.len, 100, method, path, &body);
+    ok = request(r.data, r.len, 100, method, path, &body, &from);
     check("a method and a path that are too long are cut", ok && strlen(method) == 15 && strlen(path) == 255);
     sb_free(&body);
     sb_free(&r);
+}
+
+/* ---------------- Who may use the server ---------------- */
+
+/* headers: whole lines */
+static bool allowed(const char *headers, const char *address) {
+    char method[16], path[256];
+    http_from from;
+    sbuf body, r;
+    sb_init(&body, 16);
+    sb_init(&r, 1024);
+    sb_printf(&r, "POST / HTTP/1.1\r\n%sContent-Length: 2\r\n\r\nhi", headers);
+    bool ok = request(r.data, r.len, SIZE_MAX, method, path, &body, &from) && http_is_allowed(&from, address);
+    sb_free(&body);
+    sb_free(&r);
+    return ok;
+}
+
+static void test_header(const char *header, const char *value, const char *address, bool want) {
+    char lines[2048], name[128];
+    snprintf(lines, sizeof(lines), "%s%s: %s\r\n", strcmp(header, "Host") ? "Host: localhost:9931\r\n" : "", header, value);
+    snprintf(name, sizeof(name), "%s on %s: %s \"%.30s\"", want ? "allowed" : "refused", address, header, value);
+    check(name, allowed(lines, address) == want);
+}
+
+static void test_allowed(void) {
+    static const char *const good_origins[] = { "http://localhost", "http://localhost:3000", "https://127.0.0.1:8443", "http://[::1]:80", "HTTP://LOCALHOST:3000",
+                                                "chrome-extension://abcdef", "app://notes.example" };
+    static const char *const bad_origins[] = { "null", "NULL", "", "x", "://x", "*", "https://example.com", "HTTPS://EXAMPLE.COM", "http://localhost.evil.example", "http://127.0.0.1.evil.example:80",
+                                               "http://localhost@evil.example", "http://localhost:1@evil.example", "http://localhost:80/x", "http://evil.example#localhost", "http://", "http://0.0.0.0",
+                                               "http://192.168.1.5", "http://localhost https://evil.example", "app://x, https://evil.example", "app://x\ny", "http://[::1", "http://::1" };
+    static const char *const good_hosts[] = { "localhost", "localhost:9931", "LocalHost:1", "127.0.0.1", "127.0.0.1:9931", "[::1]:9931" };
+    static const char *const bad_hosts[] = { "", "evil.example", "evil.example:9931", "localhost.evil.example", "127.0.0.1.evil.example", "localhost@evil.example", "localhost:80:80", "192.168.1.5", "127.0.0.5" };
+#define ALL(list, header, want) for (size_t i = 0; i < sizeof(list) / sizeof(*list); i++) test_header(header, list[i], "127.0.0.1", want)
+    ALL(good_origins, "Origin", true);
+    ALL(bad_origins, "Origin", false);
+    ALL(good_hosts, "Host", true);
+    ALL(bad_hosts, "Host", false);
+    test_header("Host", "127.0.0.5:9931", "127.0.0.5", true);
+    test_header("Host", "evil.example", "127.0.0.5", false);
+    test_header("Host", "192.168.1.5:9931", "192.168.1.5", true);
+    test_header("Host", "computer.example", "0.0.0.0", true);
+    test_header("Origin", "http://192.168.1.5:3000", "192.168.1.5", true);
+    test_header("Origin", "https://evil.example", "0.0.0.0", false);
+
+#define HOST "Host: localhost\r\n"
+    check("allowed: no Origin and no Host", allowed("", "127.0.0.1"));
+    check("refused: two origins", !allowed(HOST "Origin: http://localhost\r\nOrigin: https://evil.example\r\n", "127.0.0.1"));
+    check("refused: the same origin twice", !allowed(HOST "Origin: http://localhost\r\nOrigin: http://localhost\r\n", "127.0.0.1"));
+    check("refused: an empty origin and another one", !allowed(HOST "Origin:\r\norigin: http://localhost\r\n", "127.0.0.1"));
+    check("refused: two hosts", !allowed(HOST "Host: evil.example\r\n", "127.0.0.1"));
+    check("allowed: spaces around the values", allowed("host:\t localhost \r\nORIGIN:http://localhost\t\r\n", "127.0.0.1"));
+    char text[1200];
+    for (size_t n = 254; n <= 1000; n += n < 257 ? 1 : 743) { /* 255 characters fit */
+        memset(text, 'a', n);
+        memcpy(text, "app://", 6);
+        text[n] = 0;
+        test_header("Origin", text, "127.0.0.1", n <= 255);
+        memcpy(text, "localhost", 9);
+        test_header("Host", text, "0.0.0.0", n <= 255);
+    }
+}
+
+static void test_answer_header(void) {
+    static const char *const origins[] = { NULL, "", "http://localhost:3000" };
+    for (int i = 0; i < 3; i++) {
+        int fd[2];
+        char got[1024];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd) != 0) { perror("socketpair"); exit(1); }
+        bool ok = send_http_json(fd[0], origins[i], 200, "OK", "{}", 2);
+        ssize_t n = read(fd[1], got, sizeof(got) - 1);
+        got[n > 0 ? n : 0] = 0;
+        close(fd[0]);
+        close(fd[1]);
+        ok = ok && strstr(got, "\r\nVary: Origin\r\n") && strstr(got, "\r\nContent-Length: 2\r\n") && strstr(got, "\r\n\r\n{}");
+        ok = ok && (i == 2 ? strstr(got, "\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\n") != NULL : !strstr(got, "Access-Control"));
+        check(i == 2 ? "an answer names the origin" : "an answer without an origin", ok);
+    }
 }
 
 /* ---------------- JSON ---------------- */
@@ -198,6 +279,8 @@ int main(void) {
     alarm(120); /* a reader that never ends is a mistake too */
     test_requests();
     test_path();
+    test_allowed();
+    test_answer_header();
     test_large("a body of 64 MiB in chunks", POST "Transfer-Encoding: chunked\r\n\r\n", 64 << 20, true, true);
     test_large("a body above 64 MiB in chunks", POST "Transfer-Encoding: chunked\r\n\r\n", (64 << 20) + 1, true, false);
     test_large("a chunk size without a line end", POST "Transfer-Encoding: chunked\r\n\r\n", 32 << 20, false, false);

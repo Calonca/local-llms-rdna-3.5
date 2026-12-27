@@ -51,6 +51,7 @@ static double srv_wall_s(void) {
 }
 
 static const char *g_progress_file = NULL;
+static bool g_local_images = false; /* --allow-local-images */
 
 static void write_progress_json(const char *phase, uint64_t req_seq,
                                 uint32_t done, uint32_t total, uint32_t cached, double tps) {
@@ -389,6 +390,8 @@ static uint8_t *b64_decode(const char *src, size_t src_len, size_t *out_len) {
     return dst;
 }
 
+static bool is_local_file(const char *url) { return strncmp(url, "file://", 7) == 0; }
+
 static uint8_t *load_image_url_bytes(const char *url, size_t ulen, size_t *out_len) {
     if (!url || ulen == 0) return NULL;
     if (ulen > 5 && strncmp(url, "data:", 5) == 0) {
@@ -397,7 +400,7 @@ static uint8_t *load_image_url_bytes(const char *url, size_t ulen, size_t *out_l
         size_t off = (size_t)(comma + 1 - url);
         return b64_decode(url + off, ulen - off, out_len);
     }
-    if (ulen > 7 && strncmp(url, "file://", 7) == 0) {
+    if (g_local_images && is_local_file(url)) {
         char path[1024];
         size_t pl = ulen - 7;
         if (pl >= sizeof(path)) return NULL;
@@ -415,6 +418,25 @@ static uint8_t *load_image_url_bytes(const char *url, size_t ulen, size_t *out_l
         return buf;
     }
     return NULL;
+}
+
+/* The address of an image in a message: "image_url" is a text or an object with "url". NULL if there is none. */
+static const jval *image_url(const jval *item) {
+    const jval *u = jobj_get(item, "image_url");
+    if (u && u->type == J_OBJ) u = jobj_get(u, "url");
+    return u && u->type == J_STR ? u : NULL;
+}
+
+static bool has_local_image(const jval *req) {
+    const jval *msgs = jobj_get(req, "messages");
+    for (size_t i = 0; msgs && msgs->type == J_ARR && i < msgs->count; i++) {
+        const jval *content = jobj_get(&msgs->items[i], "content");
+        for (size_t k = 0; content && content->type == J_ARR && k < content->count; k++) {
+            const jval *u = image_url(&content->items[k]);
+            if (u && is_local_file(u->sval)) return true;
+        }
+    }
+    return false;
 }
 
 static const q4_vision_out *vis_cache_encode(q4_vision_ctx *vis, vis_cache *vc,
@@ -479,11 +501,9 @@ static void emit_multimodal_content(const q4_tokenizer *tok,
                 uint8_t *raw = NULL;
                 size_t raw_len = 0;
                 const jval *iu = jobj_get(it, "image_url");
-                if (iu && iu->type == J_OBJ) {
-                    const jval *u = jobj_get(iu, "url");
-                    if (u && u->type == J_STR) raw = load_image_url_bytes(u->sval, u->slen, &raw_len);
-                } else if (iu && iu->type == J_STR) {
-                    raw = load_image_url_bytes(iu->sval, iu->slen, &raw_len);
+                if (iu && (iu->type == J_OBJ || iu->type == J_STR)) {
+                    const jval *u = image_url(it);
+                    if (u) raw = load_image_url_bytes(u->sval, u->slen, &raw_len);
                 } else {
                     const jval *dt = jobj_get(it, "data");
                     if (dt && dt->type == J_STR) raw = b64_decode(dt->sval, dt->slen, &raw_len);
@@ -1546,12 +1566,24 @@ static void unload_engine(server_state *st) {
     fprintf(stderr, "[qwen4-server] Model unloaded (standby mode, 0 MiB GPU).\n");
 }
 
-static void handle_chat_completions(server_state *st, int cfd, const sbuf *body) {
+static void handle_chat_completions(server_state *st, int cfd, const char *origin, const sbuf *body) {
     jparser p = { body->data, body->len, 0 };
     jval req;
     if (!jparse_val(&p, &req, 0) || req.type != J_OBJ) {
         const char *err = "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}";
-        send_http_json(cfd, 400, "Bad Request", err, strlen(err));
+        send_http_json(cfd, origin, 400, "Bad Request", err, strlen(err));
+        return;
+    }
+    if (!g_local_images && has_local_image(&req)) {
+        const char *err = "{\"error\":{\"message\":\"Images from local files are off. Send the image as a data: URL, or start the server with --allow-local-images\",\"type\":\"invalid_request_error\"}}";
+        send_http_json(cfd, origin, 400, "Bad Request", err, strlen(err));
+        jval_free(&req);
+        return;
+    }
+    if (!ensure_engine_loaded(st)) {
+        const char *err = "{\"error\":{\"message\":\"Failed to load model\",\"type\":\"server_error\"}}";
+        send_http_json(cfd, origin, 503, "Service Unavailable", err, strlen(err));
+        jval_free(&req);
         return;
     }
 
@@ -1632,7 +1664,7 @@ static void handle_chat_completions(server_state *st, int cfd, const sbuf *body)
         snprintf(err, sizeof(err),
                  "{\"error\":{\"message\":\"Prompt (%zu tokens) exceeds server context (%u)\",\"type\":\"invalid_request_error\"}}",
                  prompt_toks.len, max_ctx_safe);
-        send_http_json(cfd, 400, "Bad Request", err, strlen(err));
+        send_http_json(cfd, origin, 400, "Bad Request", err, strlen(err));
         free(prompt_toks.ids);
         jval_free(&req);
         return;
@@ -1693,14 +1725,16 @@ static void handle_chat_completions(server_state *st, int cfd, const sbuf *body)
     memcpy(seq, prompt_toks.ids, prompt_toks.len * sizeof(int32_t));
 
     if (stream) {
-        const char *sse_hdr =
+        sbuf sse_hdr; sb_init(&sse_hdr, 512);
+        sb_puts(&sse_hdr,
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream; charset=utf-8\r\n"
-            "Cache-Control: no-cache\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Headers: *\r\n"
-            "Connection: close\r\n\r\n";
-        if (!send_all(cfd, sse_hdr, strlen(sse_hdr))) gctx.aborted = true;
+            "Cache-Control: no-cache\r\n");
+        put_cors_headers(&sse_hdr, origin);
+        sb_puts(&sse_hdr, "Connection: close\r\n\r\n");
+        bool sent = send_all(cfd, sse_hdr.data, sse_hdr.len);
+        sb_free(&sse_hdr);
+        if (!sent) gctx.aborted = true;
         else {
             sbuf first_chunk; sb_init(&first_chunk, 384);
             sb_printf(&first_chunk,
@@ -1833,7 +1867,7 @@ static void handle_chat_completions(server_state *st, int cfd, const sbuf *body)
             "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu}}",
             finish_reason, prompt_toks.len, n_gen, prompt_toks.len + (size_t)n_gen);
         sb_append(&resp, tail, (size_t)tl);
-        send_http_json(cfd, 200, "OK", resp.data, resp.len);
+        send_http_json(cfd, origin, 200, "OK", resp.data, resp.len);
         sb_free(&resp);
     }
 
@@ -1896,6 +1930,7 @@ int main(int argc, char **argv) {
                 "  --hsaco  <path.hsaco>    Compiled gfx1150 kernel binary (default: build/qwen4_kernels.hsaco)\n"
                 "  --host   <addr>          Bind address (default: 127.0.0.1)\n"
                 "  --port   <port>          Listen port (default: 9931)\n"
+                "  --allow-local-images     Let requests name image files on this computer (file://)\n"
                 "  --alias  <name>          Reported model ID (default: qwen4-35b)\n"
                 "  --ctx    <tokens>        Max context length (default: 131072)\n"
                 "  --draft  <K>             Speculative draft count, 0 to disable (default: 7)\n"
@@ -1919,6 +1954,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) n_draft = atoi(argv[++i]);
         else if (strcmp(argv[i], "--lm-mode") == 0 && i + 1 < argc) lm_mode = atoi(argv[++i]);
         else if (strcmp(argv[i], "--lazy") == 0) lazy_load = true;
+        else if (strcmp(argv[i], "--allow-local-images") == 0) g_local_images = true;
         else if (strcmp(argv[i], "--idle-unload") == 0 && i + 1 < argc) idle_unload = atoi(argv[++i]);
         else if (strcmp(argv[i], "--progress-file") == 0 && i + 1 < argc) g_progress_file = argv[++i];
     }
@@ -2019,38 +2055,37 @@ int main(int argc, char **argv) {
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
         char method[16], path[256];
-        if (read_http_request(cfd, method, sizeof(method), path, sizeof(path), &body)) {
-            if (strcmp(method, "OPTIONS") == 0) {
-                const char *opt =
-                    "HTTP/1.1 204 No Content\r\n"
-                    "Access-Control-Allow-Origin: *\r\n"
-                    "Access-Control-Allow-Headers: *\r\n"
-                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                    "Content-Length: 0\r\nConnection: close\r\n\r\n";
-                send_all(cfd, opt, strlen(opt));
+        http_from from;
+        if (read_http_request(cfd, method, sizeof(method), path, sizeof(path), &body, &from)) {
+            const char *origin = from.origin;
+            if (!http_is_allowed(&from, host)) {
+                const char *err = "{\"error\":{\"message\":\"Only programs and pages on this computer may use this server\",\"type\":\"invalid_request_error\"}}";
+                send_http_json(cfd, NULL, 403, "Forbidden", err, strlen(err));
+            } else if (strcmp(method, "OPTIONS") == 0) {
+                sbuf opt; sb_init(&opt, 512);
+                sb_puts(&opt, "HTTP/1.1 204 No Content\r\n");
+                put_cors_headers(&opt, origin);
+                sb_puts(&opt, "Content-Length: 0\r\nConnection: close\r\n\r\n");
+                send_all(cfd, opt.data, opt.len);
+                sb_free(&opt);
             } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
                 char ok[128];
                 int ol = snprintf(ok, sizeof(ok), "{\"status\":\"ok\",\"loaded\":%s}", st.eng ? "true" : "false");
-                send_http_json(cfd, 200, "OK", ok, (size_t)ol);
+                send_http_json(cfd, origin, 200, "OK", ok, (size_t)ol);
             } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/v1/models") == 0 || strcmp(path, "/models") == 0)) {
                 char resp[512];
                 int rl = snprintf(resp, sizeof(resp),
                     "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
                     "\"created\":%ld,\"owned_by\":\"qwen4-fast\"}]}",
                     alias, (long)time(NULL));
-                send_http_json(cfd, 200, "OK", resp, (size_t)rl);
+                send_http_json(cfd, origin, 200, "OK", resp, (size_t)rl);
             } else if (strcmp(method, "POST") == 0 &&
                        (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/chat/completions") == 0)) {
-                if (!ensure_engine_loaded(&st)) {
-                    const char *err = "{\"error\":{\"message\":\"Failed to load model\",\"type\":\"server_error\"}}";
-                    send_http_json(cfd, 503, "Service Unavailable", err, strlen(err));
-                } else {
-                    handle_chat_completions(&st, cfd, &body);
-                    st.last_used_s = srv_mono_s();
-                }
+                handle_chat_completions(&st, cfd, origin, &body);
+                st.last_used_s = srv_mono_s();
             } else {
                 const char *nf = "{\"error\":{\"message\":\"Not found\",\"type\":\"invalid_request_error\"}}";
-                send_http_json(cfd, 404, "Not Found", nf, strlen(nf));
+                send_http_json(cfd, origin, 404, "Not Found", nf, strlen(nf));
             }
         }
         close(cfd);
