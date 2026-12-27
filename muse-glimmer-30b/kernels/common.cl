@@ -24,6 +24,8 @@
 #define MUSE_SWA_OFF_V_SCALE  2162688u
 #define MUSE_SWA_LAYER_STRIDE 2228224u
 
+typedef uint32_t u32_a2 __attribute__((aligned(2)));
+
 static inline float fast_sinf(float x) { return __builtin_elementwise_sin(x); }
 static inline float fast_cosf(float x) { return __builtin_elementwise_cos(x); }
 
