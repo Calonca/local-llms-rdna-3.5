@@ -1,5 +1,7 @@
 #include "json.h"
 
+#include <math.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +20,7 @@ void sb_clear(sbuf *b) { b->len = 0; if (b->data) b->data[0] = '\0'; }
 void sb_reserve(sbuf *b, size_t extra) {
     if (b->len + extra + 1 <= b->cap) return;
     size_t nc = b->cap ? b->cap : 256;
+    if (extra > SIZE_MAX / 4 || b->len > SIZE_MAX / 4) { fprintf(stderr, "text buffer too large\n"); abort(); }
     while (nc < b->len + extra + 1) nc *= 2;
     b->data = realloc(b->data, nc);
     b->cap = nc;
@@ -31,6 +34,19 @@ void sb_append(sbuf *b, const char *s, size_t n) {
 }
 void sb_puts(sbuf *b, const char *s) { sb_append(b, s, strlen(s)); }
 void sb_putc(sbuf *b, char c) { sb_reserve(b, 1); b->data[b->len++] = c; b->data[b->len] = '\0'; }
+
+void sb_printf(sbuf *b, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(NULL, 0, format, args);
+    va_end(args);
+    if (n <= 0) return;
+    sb_reserve(b, (size_t)n);
+    va_start(args, format);
+    vsnprintf(b->data + b->len, (size_t)n + 1, format, args);
+    va_end(args);
+    b->len += (size_t)n;
+}
 
 void sb_append_json_str_body(sbuf *b, const char *s, size_t n) {
     for (size_t i = 0; i < n; i++) {
@@ -241,7 +257,7 @@ bool jparse_val(jparser *p, jval *out, int depth) {
     } else if (c == '-' || (c >= '0' && c <= '9')) {
         char *end = NULL;
         double v = strtod(p->s + p->pos, &end);
-        if (end == p->s + p->pos) return false;
+        if (end == p->s + p->pos || !isfinite(v)) return false;
         p->pos = (size_t)(end - p->s);
         out->type = J_NUM; out->nval = v;
     } else {

@@ -18,6 +18,7 @@ void sb_reserve(sbuf *b, size_t extra);
 void sb_append(sbuf *b, const char *s, size_t n);
 void sb_puts(sbuf *b, const char *s);
 void sb_putc(sbuf *b, char c);
+void sb_printf(sbuf *b, const char *format, ...) __attribute__((format(printf, 2, 3)));
 void sb_append_json_str_body(sbuf *b, const char *s, size_t n); /* without the quotes */
 void sb_append_json_str(sbuf *b, const char *s, size_t n);
 

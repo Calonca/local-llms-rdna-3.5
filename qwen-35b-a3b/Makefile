@@ -15,7 +15,7 @@ ENGINE_OBJS := build/hsa_rt.o build/drm_rt.o build/bpe_tokenizer.o build/tokeniz
                build/qwen4_engine.o build/qwen4_engine_cpu.o build/qwen4_engine_load.o \
                build/qwen4_engine_state.o build/qwen4_engine_forward.o build/qwen4_engine_sample.o
 
-.PHONY: all clean kernels verify-spills
+.PHONY: all clean kernels verify-spills test-http
 
 all: build/qwen4_kernels.hsaco verify-spills build/q4pack build/qwen4-server build/test_engine
 
@@ -74,5 +74,10 @@ build/test_engine: build/test_engine.o $(ENGINE_OBJS) | build
 build/bench_kernels: build/bench_kernels.o build/hsa_rt.o build/drm_rt.o | build
 	$(CC) $(CFLAGS) build/bench_kernels.o build/hsa_rt.o build/drm_rt.o -o build/bench_kernels $(LDFLAGS)
 
+# Broken and oversized requests, with a check of every memory access
+test-http: $(COMMON)/test_http.c $(COMMON)/http.c $(COMMON)/json.c $(COMMON)/http.h $(COMMON)/json.h | build
+	$(CLANG_GPU) -g -O1 -fsanitize=address -Wall -Wextra -I$(COMMON) $(filter %.c,$^) -o build/test_http -lpthread
+	build/test_http
+
 clean:
-	rm -rf build/*.o build/q4pack build/qwen4-server build/test_engine build/bench_kernels build/qwen4_kernels.hsaco
+	rm -rf build/*.o build/q4pack build/qwen4-server build/test_engine build/test_http build/bench_kernels build/qwen4_kernels.hsaco

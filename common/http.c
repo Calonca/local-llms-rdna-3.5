@@ -1,12 +1,15 @@
 #define _GNU_SOURCE /* strcasestr */
 #include "http.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+
+enum { MAX_BODY = 64 * 1024 * 1024, MAX_CHUNK_LINE = 8192 };
 
 bool send_all(int fd, const char *buf, size_t len) {
     size_t sent = 0;
@@ -92,12 +95,14 @@ bool read_http_request(int fd, char *method, size_t mcap, char *path, size_t pca
         size_t pos = 0;
         for (;;) {
             while (!strstr(cbuf.data + pos, "\r\n")) {
-                ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+                ssize_t n = cbuf.len - pos > MAX_CHUNK_LINE ? 0 : recv(fd, tmp, sizeof(tmp), 0);
                 if (n <= 0) { sb_free(&cbuf); sb_free(&raw); return false; }
                 sb_append(&cbuf, tmp, (size_t)n);
             }
             char *crlf = strstr(cbuf.data + pos, "\r\n");
-            size_t csz = (size_t)strtoull(cbuf.data + pos, NULL, 16);
+            /* The size comes from the other side. strtoull would also take a sign or no number at all. */
+            unsigned long long csz = isxdigit((unsigned char)cbuf.data[pos]) ? strtoull(cbuf.data + pos, NULL, 16) : MAX_BODY + 1ull;
+            if (csz > MAX_BODY - body->len) { sb_free(&cbuf); sb_free(&raw); return false; }
             pos = (size_t)(crlf - cbuf.data) + 2;
             if (csz == 0) break;
             while (cbuf.len < pos + csz + 2) {
@@ -110,7 +115,7 @@ bool read_http_request(int fd, char *method, size_t mcap, char *path, size_t pca
         }
         sb_free(&cbuf);
     } else if (has_cl && content_len > 0) {
-        if (content_len > 64 * 1024 * 1024) { sb_free(&raw); return false; }
+        if (content_len > MAX_BODY) { sb_free(&raw); return false; }
         sb_reserve(body, content_len);
         size_t have = raw.len - hdr_end;
         if (have > content_len) have = content_len;

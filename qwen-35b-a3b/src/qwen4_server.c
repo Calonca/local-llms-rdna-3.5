@@ -836,6 +836,7 @@ static bool parse_qwen4_tool_call(const char *xml, size_t len, const jval *tools
                     const char *pk = props->keys[pi];
                     char otag[96], ctag[96];
                     int ol = snprintf(otag, sizeof(otag), "<%s>", pk);
+                    if (ol + 1 >= (int)sizeof(ctag)) continue; /* the tags do not fit */
                     snprintf(ctag, sizeof(ctag), "</%s>", pk);
                     const char *op = strstr(cur, otag);
                     if (op && op < fn_end) {
@@ -910,8 +911,8 @@ static bool parse_qwen4_tool_call(const char *xml, size_t len, const jval *tools
                             const char *pk = props->keys[pi];
                             char otag[96], ctag[96];
                             int ol = snprintf(otag, sizeof(otag), "<%s>", pk);
-                            int cl = snprintf(ctag, sizeof(ctag), "</%s>", pk);
-                            (void)cl;
+                            if (ol + 1 >= (int)sizeof(ctag)) continue; /* the tags do not fit */
+                            snprintf(ctag, sizeof(ctag), "</%s>", pk);
                             const char *op = strstr(body, otag);
                             if (op && op < body_end) {
                                 const char *vs = op + ol;
@@ -1003,7 +1004,7 @@ typedef struct {
     const char         *req_id;
     uint64_t            req_seq;
     long                created;
-    const char         *model_name;
+    const char         *model_name;     /* as a JSON string, with quotes */
     const q4_tokenizer *tok;
     const jval         *tools;
     bool                has_tools;
@@ -1073,12 +1074,10 @@ static void server_prefill_cb(uint32_t done_tok, uint32_t total_tok, double elap
 static bool sse_send_delta(gen_stream_ctx *ctx, const char *field, const char *text, size_t n) {
     if (!ctx->stream || n == 0) return true;
     sbuf j; sb_init(&j, n + 256);
-    char pfx[256];
-    int pl = snprintf(pfx, sizeof(pfx),
+    sb_printf(&j,
         "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
-        "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"%s\":",
+        "\"model\":%s,\"choices\":[{\"index\":0,\"delta\":{\"%s\":",
         ctx->req_id, ctx->created, ctx->model_name, field);
-    sb_append(&j, pfx, (size_t)pl);
     sb_append_json_str(&j, text, n);
     sb_puts(&j, "},\"finish_reason\":null}]}\n\n");
     bool ok = send_all(ctx->fd, j.data, j.len);
@@ -1091,13 +1090,11 @@ static bool sse_send_tc_start(gen_stream_ctx *ctx, int idx, const char *call_id,
     sb_putc(&ctx->tc_acc_args, '{');
     if (!ctx->stream) return true;
     sbuf j; sb_init(&j, name_len + 320);
-    char pfx[256];
-    int pl = snprintf(pfx, sizeof(pfx),
+    sb_printf(&j,
         "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
-        "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,"
+        "\"model\":%s,\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,"
         "\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":",
         ctx->req_id, ctx->created, ctx->model_name, idx, call_id);
-    sb_append(&j, pfx, (size_t)pl);
     sb_append_json_str(&j, name, name_len);
     sb_puts(&j, ",\"arguments\":\"{\"}}]},\"finish_reason\":null}]}\n\n");
     bool ok = send_all(ctx->fd, j.data, j.len);
@@ -1111,13 +1108,11 @@ static bool sse_send_tc_args(gen_stream_ctx *ctx, int idx, const char *frag, siz
     sb_append(&ctx->tc_acc_args, frag, frag_len);
     if (!ctx->stream) return true;
     sbuf j; sb_init(&j, frag_len * 2 + 256);
-    char pfx[256];
-    int pl = snprintf(pfx, sizeof(pfx),
+    sb_printf(&j,
         "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
-        "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,"
+        "\"model\":%s,\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,"
         "\"function\":{\"arguments\":",
         ctx->req_id, ctx->created, ctx->model_name, idx);
-    sb_append(&j, pfx, (size_t)pl);
     sb_append_json_str(&j, frag, frag_len);
     sb_puts(&j, "}}]},\"finish_reason\":null}]}\n\n");
     bool ok = send_all(ctx->fd, j.data, j.len);
@@ -1192,6 +1187,7 @@ static void tc_stream_step(gen_stream_ctx *ctx, bool flush_end) {
                         const char *pk = props->keys[pi];
                         char otag[96], ctag[96];
                         int ol = snprintf(otag, sizeof(otag), "<%s>", pk);
+                        if (ol + 1 >= (int)sizeof(ctag)) continue; /* the tags do not fit */
                         snprintf(ctag, sizeof(ctag), "</%s>", pk);
                         const char *op = strstr(cur, otag);
                         if (op && op < lim) {
@@ -1339,13 +1335,11 @@ static void emit_completed_tool_call(gen_stream_ctx *ctx) {
 
         if (ctx->stream) {
             sbuf j; sb_init(&j, args.len + 320);
-            char pfx[256];
-            int pl = snprintf(pfx, sizeof(pfx),
+            sb_printf(&j,
                 "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
-                "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,"
+                "\"model\":%s,\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,"
                 "\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":",
                 ctx->req_id, ctx->created, ctx->model_name, idx, call_id);
-            sb_append(&j, pfx, (size_t)pl);
             sb_append_json_str(&j, name.data, name.len);
             sb_puts(&j, ",\"arguments\":");
             sb_append_json_str(&j, args.data, args.len);
@@ -1651,7 +1645,10 @@ static void handle_chat_completions(server_state *st, int cfd, const sbuf *body)
     uint64_t this_seq = ++st->req_seq;
     snprintf(req_id, sizeof(req_id), "chatcmpl-q4f-%llu", (unsigned long long)this_seq);
     long created = (long)time(NULL);
-    const char *model_name = jstr_or(jobj_get(&req, "model"), st->alias);
+    const char *asked_name = jstr_or(jobj_get(&req, "model"), st->alias);
+    sbuf name_json; sb_init(&name_json, 64);
+    sb_append_json_str(&name_json, asked_name, strlen(asked_name));
+    const char *model_name = name_json.data;
 
     gen_stream_ctx gctx;
     memset(&gctx, 0, sizeof(gctx));
@@ -1705,12 +1702,13 @@ static void handle_chat_completions(server_state *st, int cfd, const sbuf *body)
             "Connection: close\r\n\r\n";
         if (!send_all(cfd, sse_hdr, strlen(sse_hdr))) gctx.aborted = true;
         else {
-            char first_chunk[384];
-            int fl = snprintf(first_chunk, sizeof(first_chunk),
+            sbuf first_chunk; sb_init(&first_chunk, 384);
+            sb_printf(&first_chunk,
                 "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
-                "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+                "\"model\":%s,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
                 req_id, created, model_name);
-            if (!send_all(cfd, first_chunk, (size_t)fl)) gctx.aborted = true;
+            if (!send_all(cfd, first_chunk.data, first_chunk.len)) gctx.aborted = true;
+            sb_free(&first_chunk);
         }
     }
 
@@ -1790,24 +1788,23 @@ static void handle_chat_completions(server_state *st, int cfd, const sbuf *body)
 
     if (stream) {
         if (!gctx.aborted) {
-            char fin[512];
-            int fl = snprintf(fin, sizeof(fin),
+            sbuf fin; sb_init(&fin, 512);
+            sb_printf(&fin,
                 "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
-                "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
+                "\"model\":%s,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
                 "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu}}\n\n"
                 "data: [DONE]\n\n",
                 req_id, created, model_name, finish_reason,
                 prompt_toks.len, n_gen, prompt_toks.len + (size_t)n_gen);
-            send_all(cfd, fin, (size_t)fl);
+            send_all(cfd, fin.data, fin.len);
+            sb_free(&fin);
         }
     } else {
         sbuf resp; sb_init(&resp, gctx.acc_content.len + gctx.acc_reasoning.len + 1024);
-        char pfx[384];
-        int pl = snprintf(pfx, sizeof(pfx),
-            "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":\"%s\","
+        sb_printf(&resp,
+            "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":%s,"
             "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":",
             req_id, created, model_name);
-        sb_append(&resp, pfx, (size_t)pl);
         if (gctx.acc_content.len > 0 || gctx.n_tcs == 0) {
             sb_append_json_str(&resp, gctx.acc_content.data, gctx.acc_content.len);
         } else {
@@ -1865,6 +1862,7 @@ static void handle_chat_completions(server_state *st, int cfd, const sbuf *body)
     sb_free(&gctx.acc_reasoning);
     free(seq);
     free(prompt_toks.ids);
+    sb_free(&name_json);
     jval_free(&req);
 }
 
