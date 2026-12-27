@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { BEST = 192, MAX_BEST = BEST + 64 }; /* the kernel gives at least BEST, and stops at MAX_BEST */
+enum { BEST = 2048, MAX_BEST = BEST + 64 }; /* the kernel gives at least BEST, and stops at MAX_BEST */
 enum { CONTROL = 200000, N_CONTROL = 32 }; /* the control tokens are always in the list */
 
 static void run(muse_engine *e, int k, uint32_t groups, const void *args, size_t bytes) {

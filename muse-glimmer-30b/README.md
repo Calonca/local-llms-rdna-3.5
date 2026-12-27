@@ -43,7 +43,7 @@ It cannot tell how long a kernel takes on the card, and it does not notice when 
 
 Matrices in five formats have fast kernels for prompts: IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S and Q4_K. The engine also accepts matrices in Q3_K, IQ2_XS, Q2_K, Q2_0, IQ1_S, IQ1_M, IQ4_XS and Q8_0, but reads prompts with them token by token, which is slow.
 
-The output layer does not multiply the whole output matrix. With a copy that has 1 bit per weight it first works out a rough value for every token, and then the exact values of about 200 with the highest ones. The next token is always one of these, or a control token. So the most likely token can be missing. The exact values come from the graphics card if `output.weight` is IQ3_S, as in the model file above, and from the CPU for other formats.
+The output layer does not multiply the whole output matrix. With a copy that has 1 bit per weight it first works out a rough value for every token, and then the exact values of about 2048 with the highest ones. The next token is always one of these, or a control token. So the most likely token can be missing. The exact values come from the graphics card if `output.weight` is IQ3_S, as in the model file above, and from the CPU for other formats.
 
 Unlike the Qwen engine, this one reads the GGUF directly, without a packing step.
 
