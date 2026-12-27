@@ -91,7 +91,7 @@ static void write_model(const made_model *m, size_t cut) {
     uint64_t offset = 0;
     for (int i = 0; i < TENSORS; i++) {
         const made_tensor *t = &m->t[i];
-        put_text(f, t->name); put32(f, 2); put64(f, t->K); put64(f, t->N); put32(f, t->type); put64(f, offset);
+        put_text(f, t->name); put32(f, 4); put64(f, t->K); put64(f, t->N); put64(f, 1); put64(f, 1); put32(f, t->type); put64(f, offset);
         offset += (t->N * muse_ggml_row_bytes(t->type, t->K) + 31) / 32 * 32;
     }
     for (int i = 0; i < TENSORS; i++) {

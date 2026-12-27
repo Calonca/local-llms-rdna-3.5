@@ -822,10 +822,11 @@ static void pack_row_q1f(const float *w, uint32_t k, muse_blk_q1f *out) {
     }
 }
 
-/* The matrix must have the size that the header of the model gives */
+/* The matrix must have the size that the header of the model gives. A file can store it with two
+ * dimensions or with four, of which the last two are 1. */
 static const muse_gguf_tensor *find_output(const muse_gguf *g) {
     const muse_gguf_tensor *t = muse_gguf_find(g, "output.weight");
-    if (t && t->ndims == 2 && t->dims[0] == g->n_embd && t->dims[1] == g->n_vocab &&
+    if (t && t->dims[0] == g->n_embd && t->dims[1] == g->n_vocab && t->dims[2] == 1 && t->dims[3] == 1 &&
         g->n_embd % 256u == 0 && g->n_embd <= MAX_EMBD) return t;
     fprintf(stderr, "[muse_gguf] no usable output.weight\n");
     return NULL;
