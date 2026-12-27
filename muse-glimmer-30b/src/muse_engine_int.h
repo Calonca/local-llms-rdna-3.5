@@ -88,9 +88,9 @@ struct muse_engine {
     /* The output layer (kernels/lm_head.cl) */
     float    *rough;              /* [n_rough] and which token each value belongs to */
     uint32_t *rough_id, n_rough;
-    uint32_t *best, *n_best;      /* [512], the tokens with the highest rough values */
+    uint32_t *best, *n_best;      /* [MUSE_MAX_CANDIDATES], the tokens with the highest rough values */
     int32_t  *more;               /* one more token for the exact values; -1: none */
-    uint32_t *exact_id, *n_exact; /* [512] */
+    uint32_t *exact_id, *n_exact; /* [MUSE_MAX_CANDIDATES] */
     float    *exact;
 
     muse_work work[32];
@@ -112,7 +112,7 @@ int muse_forward(muse_engine *e, const int32_t *tokens, uint32_t n, uint32_t pos
 
 /* A token that can come next */
 typedef struct { int32_t id; float logit, chance; } muse_candidate;
-enum { MUSE_MAX_CANDIDATES = 512 };
+enum { MUSE_MAX_CANDIDATES = 2176 };
 
 /* The parts of muse_engine_next. All lists have the most likely token first.
  * The likely tokens after the last muse_forward with want_out. c has room for MUSE_MAX_CANDIDATES. */

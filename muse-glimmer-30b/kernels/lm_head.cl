@@ -119,13 +119,19 @@ __kernel void lm_head_q1f_top(
 #undef LM_Q1F_STEP_64
 #undef LM_Q1F_REDUCE
 
-/* The best of the M values: between target_cands and 448 of them, in no order.
+/* Room for the chosen tokens of one text. The list is cut at LM_LIST; the rest is for the tokens that
+ * lm_head_stage2_iq3s adds. */
+#define LM_TARGET 2048u
+#define LM_LIST   2112u
+#define LM_ROOM   2176u
+
+/* The best of the M values: between target_cands and LM_LIST of them, in no order.
  * It looks for a limit between the smallest and the largest value, by halving the range 14 times.
  *   Grid: (256, B, 1), groups of 256 */
 __kernel void lm_select_top_pairs(
     __global const float    *in_v,     /* [B, M] */
     __global const uint32_t *in_id,    /* [B, M] */
-    __global uint32_t       *cand_ids, /* [B, 512] */
+    __global uint32_t       *cand_ids, /* [B, LM_ROOM] */
     __global uint32_t       *cand_cnt, /* [B] */
     uint32_t M,
     uint32_t B,
@@ -169,8 +175,8 @@ __kernel void lm_select_top_pairs(
     }
     wg_barrier();
 
-    /* target_cands is kept between 32 and 440 */
-    uint32_t tgt = (target_cands > 440u) ? 440u : ((target_cands < 32u) ? 32u : target_cands);
+    /* target_cands is kept between 32 and LM_TARGET */
+    uint32_t tgt = (target_cands > LM_TARGET) ? LM_TARGET : ((target_cands < 32u) ? 32u : target_cands);
     #pragma clang loop unroll(disable)
     for (int iter = 0; iter < 14; iter++) {
         float mid = 0.5f * (l_lo + l_hi);
@@ -192,35 +198,35 @@ __kernel void lm_select_top_pairs(
 
     float thresh_hi = l_hi;
     float thresh_lo = l_lo;
-    __global uint32_t *out_ptr = cand_ids + (uint64_t)t * 512u;
+    __global uint32_t *out_ptr = cand_ids + (uint64_t)t * LM_ROOM;
 
     /* first all values above the limit, so that they always fit */
     for (uint32_t i = lid; i < M; i += 256u) {
         if (vp[i] > thresh_hi) {
             uint32_t pos = __atomic_fetch_add(&l_cnt, 1u, __ATOMIC_RELAXED);
-            if (pos < 448u) out_ptr[pos] = ip[i];
+            if (pos < LM_LIST) out_ptr[pos] = ip[i];
         }
     }
     wg_barrier();
-    /* then those at the limit, up to 448 in total */
+    /* then those at the limit, up to LM_LIST in total */
     for (uint32_t i = lid; i < M; i += 256u) {
         float v = vp[i];
         if (v >= thresh_lo && v <= thresh_hi) {
             uint32_t pos = __atomic_fetch_add(&l_cnt, 1u, __ATOMIC_RELAXED);
-            if (pos < 448u) out_ptr[pos] = ip[i];
+            if (pos < LM_LIST) out_ptr[pos] = ip[i];
         }
     }
     wg_barrier();
     if (lid == 0u) {
         uint32_t c = l_cnt;
-        if (c > 448u) c = 448u;
+        if (c > LM_LIST) c = LM_LIST;
         cand_cnt[t] = c;
     }
 }
 
 /* The exact values of the chosen tokens: row of W_out (IQ3_S) * H_f32
  * Adds the control tokens 200000 to 200031, and extra_ids[t] if it is a token. They can come twice.
- *   out_ids, out_raw [B, 512]
+ *   out_ids, out_raw [B, LM_ROOM]
  *   Grid: (ceil(tokens / 8) * 256, B, 1), groups of 256: one wave per token */
 __kernel void lm_head_stage2_iq3s(
     __global const uint8_t  *W_out,
@@ -259,7 +265,7 @@ __kernel void lm_head_stage2_iq3s(
 
     uint32_t id;
     if (ci < n_raw) {
-        id = cand_ids[(uint64_t)t * 512u + ci];
+        id = cand_ids[(uint64_t)t * LM_ROOM + ci];
     } else if (ci < n_raw + n_sp) {
         id = 200000u + (ci - n_raw);
     } else {
@@ -295,7 +301,7 @@ __kernel void lm_head_stage2_iq3s(
     }
     float raw = wave32_sum(acc);
     if (lane == 0u) {
-        out_ids[(uint64_t)t * 512u + ci] = id;
-        out_raw[(uint64_t)t * 512u + ci] = raw;
+        out_ids[(uint64_t)t * LM_ROOM + ci] = id;
+        out_raw[(uint64_t)t * LM_ROOM + ci] = raw;
     }
 }

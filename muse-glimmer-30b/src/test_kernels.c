@@ -551,7 +551,7 @@ static void test_half(void) {
 
 /* The output layer with a made-up matrix: the file with 1 bit per weight and the three kernels */
 static void test_output_layer(uint32_t N, uint32_t K) {
-    enum { TOKENS = 9, BEST = 192, MAX_BEST = BEST + 64 };
+    enum { TOKENS = 9, BEST = 2048, MAX_BEST = BEST + 64, ROOM = MAX_BEST + 64 };
     size_t row = muse_ggml_row_bytes(MUSE_T_IQ3_S, K);
     uint8_t *W = gpu_alloc(N * row);
     random_matrix(MUSE_T_IQ3_S, W, N * row);
@@ -631,7 +631,7 @@ static void test_output_layer(uint32_t N, uint32_t K) {
     check_untouched(value + TOKENS * M, M);
 
     /* 2. the best of these */
-    uint32_t *best = gpu_alloc(TOKENS * 512 * sizeof(uint32_t)), *count = gpu_alloc(TOKENS * sizeof(uint32_t));
+    uint32_t *best = gpu_alloc(TOKENS * ROOM * sizeof(uint32_t)), *count = gpu_alloc(TOKENS * sizeof(uint32_t));
     struct { void *value, *id, *best, *count; uint32_t M, B, target; } s = { value, id, best, count, M, TOKENS, BEST };
     run("lm_select_top_pairs", 1, TOKENS, 256, &s, sizeof(s));
     int missing = 0;
@@ -642,7 +642,7 @@ static void test_output_layer(uint32_t N, uint32_t K) {
         if (count[b] < BEST || count[b] > MAX_BEST) { missing++; continue; }
         for (uint32_t i = 0; i < M; i++) {
             int times = 0;
-            for (uint32_t c = 0; c < count[b]; c++) times += best[b * 512 + c] == id[b * M + i];
+            for (uint32_t c = 0; c < count[b]; c++) times += best[b * ROOM + c] == id[b * M + i];
             if (times > 1 || (times == 0 && value[b * M + i] >= sorted[BEST - 1])) missing++;
         }
     }
@@ -651,20 +651,20 @@ static void test_output_layer(uint32_t N, uint32_t K) {
     /* 3. their exact values, and those of the control tokens and of one more token */
     int32_t *more = gpu_alloc(TOKENS * sizeof(int32_t));
     for (uint32_t b = 0; b < TOKENS; b++) more[b] = b == 0 ? -1 : b == 1 ? (int32_t)N : (int32_t)(N - b);
-    uint32_t *out_id = gpu_alloc(TOKENS * 512 * sizeof(uint32_t)), *out_count = gpu_alloc(TOKENS * sizeof(uint32_t));
-    float *out = gpu_alloc(TOKENS * 512 * sizeof(float));
+    uint32_t *out_id = gpu_alloc(TOKENS * ROOM * sizeof(uint32_t)), *out_count = gpu_alloc(TOKENS * sizeof(uint32_t));
+    float *out = gpu_alloc(TOKENS * ROOM * sizeof(float));
     struct { void *W, *H, *best, *count, *more, *out_id, *out, *out_count; uint32_t N, K, B, max; }
         e = { W, H, best, count, more, out_id, out, out_count, N, K, TOKENS, MAX_BEST };
     run("lm_head_stage2_iq3s", (MAX_BEST + 33 + 7) / 8, TOKENS, 256, &e, sizeof(e));
-    float got[512];
-    double want[512], worst = 0;
+    float got[ROOM];
+    double want[ROOM], worst = 0;
     for (uint32_t b = 0; b < TOKENS; b++) {
         uint32_t control = N > 200000 ? 32 : 0, n = count[b] + control + (b > 1);
-        int same = out_count[b] == n && n <= 512;
+        int same = out_count[b] == n && n <= ROOM;
         for (uint32_t i = 0; i < n && same; i++) {
-            uint32_t r = i < count[b] ? best[b * 512 + i] : i < count[b] + control ? 200000 + i - count[b] : (uint32_t)more[b];
-            same = out_id[b * 512 + i] == r;
-            got[i] = out[b * 512 + i];
+            uint32_t r = i < count[b] ? best[b * ROOM + i] : i < count[b] + control ? 200000 + i - count[b] : (uint32_t)more[b];
+            same = out_id[b * ROOM + i] == r;
+            got[i] = out[b * ROOM + i];
             want[i] = exact[(size_t)b * N + r];
         }
         double err = same ? floats_error(got, want, n) : INFINITY;

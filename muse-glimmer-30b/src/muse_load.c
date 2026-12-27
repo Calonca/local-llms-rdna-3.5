@@ -190,8 +190,8 @@ static bool alloc_work(muse_engine *e) {
     e->max_pages = (e->max_ctx + MUSE_PAGE - 1) / MUSE_PAGE;
     e->n_rough = n_rough(e);
     bool ok = work(e, &e->rough, e->n_rough * F, false) && work(e, &e->rough_id, e->n_rough * 4, false) &&
-              work(e, &e->best, 512 * 4, true) && work(e, &e->n_best, 4, true) && work(e, &e->more, 4, true) &&
-              work(e, &e->exact_id, 512 * 4, true) && work(e, &e->exact, 512 * F, true) && work(e, &e->n_exact, 4, true);
+              work(e, &e->best, MUSE_MAX_CANDIDATES * 4, true) && work(e, &e->n_best, 4, true) && work(e, &e->more, 4, true) &&
+              work(e, &e->exact_id, MUSE_MAX_CANDIDATES * 4, true) && work(e, &e->exact, MUSE_MAX_CANDIDATES * F, true) && work(e, &e->n_exact, 4, true);
     if (ok) *e->more = -1;
     return ok && work(e, &e->ring, (size_t)e->n_window * MUSE_RING_LAYER, false) && work(e, &e->pages, e->max_pages * sizeof(uint64_t), true) &&
            work(e, &e->embd, B * D * F, true) && work(e, &e->res, B * D * F, false) && work(e, &e->cur, B * D * F, false) &&
@@ -219,7 +219,7 @@ static bool sizes_fit(const muse_engine *e) {
               fits(e, e->part_o, (size_t)16 * 32 * MUSE_MAX_PARTS * 128 * F) && fits(e, e->part_ml, (size_t)16 * 32 * MUSE_MAX_PARTS * 2 * F) &&
               fits(e, e->embd, B * e->D * F) && fits(e, e->res, B * e->D * F) && fits(e, e->out, e->D * F) &&
               fits(e, e->rough, n_rough(e) * F) && fits(e, e->rough_id, n_rough(e) * 4) && fits(e, e->x, e->D / 64 * sizeof(muse_act)) &&
-              fits(e, e->best, 512 * 4) && fits(e, e->exact_id, 512 * 4) && fits(e, e->exact, 512 * F);
+              fits(e, e->best, MUSE_MAX_CANDIDATES * 4) && fits(e, e->exact_id, MUSE_MAX_CANDIDATES * 4) && fits(e, e->exact, MUSE_MAX_CANDIDATES * F);
     for (uint32_t il = 0; il < e->gguf.n_layer && ok; il++) {
         const muse_layer *L = &e->layers[il];
         const struct { const muse_mat *m; const muse_act *in; const float *out; } uses[] = {

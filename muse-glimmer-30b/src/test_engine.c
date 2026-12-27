@@ -517,9 +517,9 @@ static void test_reuse(made_model *m) {
 /* ---------------- The next token ---------------- */
 
 /* Compares the likely tokens with a calculation of all tokens on the CPU. The engine first chooses about
- * 200 tokens by rough values, with weights of 1 bit. A made-up matrix can be so unlike its rough copy
+ * 2048 tokens by rough values, with weights of 1 bit. A made-up matrix can be so unlike its rough copy
  * that the most likely token is not among them. So that token only counts if its rough value is one of
- * the best 150. */
+ * the best 1500. */
 static void test_output(made_model *m, const char *name, int texts) {
     write_model(m, 0);
     muse_engine *e = load_model(MAX_POS);
@@ -560,7 +560,7 @@ static void test_output(made_model *m, const char *name, int texts) {
         for (uint32_t r = 0; r < N; r++) if (all[r] > all[best]) best = r;
         uint32_t better = 0;
         for (uint32_t r = 0; r < N; r++) better += rough[r] > rough[best];
-        if (better < 150) { counted++; wrong_first += (uint32_t)c[0].id != best; }
+        if (better < 1500) { counted++; wrong_first += (uint32_t)c[0].id != best; }
         wrong_list += n < 192;
         int control = 0;
         for (int i = 0; i < n; i++) {
