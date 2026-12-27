@@ -237,6 +237,38 @@ static bool sizes_fit(const muse_engine *e) {
     return ok;
 }
 
+/* Kilobytes in the lines of /proc/meminfo that start with this name, in bytes */
+static uint64_t meminfo(const char *name) {
+    char line[256];
+    unsigned long long kb = 0;
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    while (fgets(line, sizeof(line), f))
+        if (!strncmp(line, name, strlen(name)) && sscanf(line + strlen(name), ": %llu", &kb) == 1) break;
+    fclose(f);
+    return (uint64_t)kb << 10;
+}
+
+/* Linux stops programs when memory runs out, and not always the one that took it. So this looks before
+ * anything is loaded, and counts the keys and values of the longest text that is allowed. */
+static bool enough_memory(const muse_engine *e) {
+    const uint64_t pages = (e->max_ctx + MUSE_PAGE - 1) / MUSE_PAGE, mib = 1 << 20;
+    uint32_t window = 0;
+    for (uint32_t il = 0; il < e->gguf.n_layer; il++) window += e->gguf.is_swa[il];
+    const uint64_t weights = e->gguf.file_size - e->t_embd->nbytes; /* the input table stays in the file */
+    const uint64_t need = weights + (uint64_t)e->gguf.n_vocab * e->D / 6 +
+                          window * (uint64_t)MUSE_RING_LAYER + pages * (e->gguf.n_layer - window) * MUSE_PAGE_LAYER + 512 * mib;
+    /* vram_cap is what was free on the card at the start, without 512 MB for the desktop. Only weights go there. */
+    const uint64_t card = e->rt.vram_cap < weights ? e->rt.vram_cap : weights;
+    /* The graphics driver keeps memory of programs that have ended, and gives it to the next one */
+    const uint64_t system = meminfo("MemAvailable") + meminfo("GPUReclaim"), spare = 1024 * mib;
+    if (!system || need + spare <= system + card) return true;
+    fprintf(stderr, "[muse] not enough memory: the model and a context of %u tokens need %.1f GB, and %.1f GB should stay free for "
+            "other programs. There are %.1f GB: %.1f GB on the card and %.1f GB of system memory. Close programs or take a smaller context.\n",
+            e->max_ctx, (double)need / 1e9, (double)spare / 1e9, (double)(system + card) / 1e9, (double)card / 1e9, (double)system / 1e9);
+    return false;
+}
+
 static bool load_all(muse_engine *e, const muse_load_opts *opts) {
     const muse_gguf *g = &e->gguf;
     if (!sizes_ok(g)) return false;
@@ -256,6 +288,7 @@ static bool load_all(muse_engine *e, const muse_load_opts *opts) {
     madvise(map, g->file_size, MADV_RANDOM);
 
     if (drm_rt_init(&e->rt) != 0) { fprintf(stderr, "[muse] no usable graphics card\n"); return false; }
+    if (!enough_memory(e)) return false;
     if (drm_rt_load_hsaco(&e->rt, opts->hsaco_path) <= 0) {
         fprintf(stderr, "[muse] cannot load the kernels from %s\n", opts->hsaco_path);
         return false;

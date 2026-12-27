@@ -1,6 +1,7 @@
 #ifndef MUSE_ENGINE_H
 #define MUSE_ENGINE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 typedef struct muse_engine muse_engine;
@@ -21,6 +22,10 @@ void         muse_engine_free(muse_engine *e);
  * is not calculated again. Returns the number of tokens that were reused, or -1 with a message. */
 int muse_engine_read(muse_engine *e, const int32_t *tokens, uint32_t n);
 
+/* Lets the program look around during a long muse_engine_read: go_on is called after every 256 tokens or
+ * less. If it returns false, muse_engine_read stops and returns -2. What was read is kept. NULL: off. */
+void muse_engine_while_reading(muse_engine *e, bool (*go_on)(void *arg, uint32_t done, uint32_t n), void *arg);
+
 /* How to pick a token. All zero: always the most likely one. */
 typedef struct {
     float temperature;    /* 0: the most likely token. Higher: more variety. */
@@ -32,7 +37,7 @@ typedef struct {
 } muse_sampling;
 
 /* Picks the token that comes after the text of the last muse_engine_read. random: any number to start
- * with, changed by each call. Only the tokens with the highest rough values take part, about 200.
+ * with, changed by each call. Only the tokens with the highest rough values take part, about 2048.
  * Returns -1, with a message, if no text was read. */
 int32_t muse_engine_next(muse_engine *e, const muse_sampling *s, uint64_t *random);
 

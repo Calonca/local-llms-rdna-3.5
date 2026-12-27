@@ -25,4 +25,7 @@ bool read_http_request(int fd, char *method, size_t mcap, char *path, size_t pca
  * name point here. */
 bool http_is_allowed(const http_from *from, const char *address);
 
+/* The other side has closed the connection. For the time between reading the request and the answer. */
+bool http_client_gone(int fd);
+
 #endif /* HTTP_H */
