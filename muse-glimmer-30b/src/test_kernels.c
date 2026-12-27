@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* 64 inputs of a matrix as 8-bit numbers: act_q8_64 in ../common/kernel_common.cl */
 typedef struct { float scale, sum_x; int8_t q[64]; } act64;
@@ -560,6 +561,147 @@ static void test_many(int f, const uint8_t *W, uint32_t N, uint32_t K, int wide)
     free(want);
 }
 
+static int by_size(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x < y) - (x > y);
+}
+
+static void test_half(void) {
+    int wrong = 0;
+    for (uint32_t h = 0; h < 0x7C00; h++) { /* every 16-bit float, and numbers next to it */
+        float x = muse_fp16_to_f32((uint16_t)h);
+        wrong += muse_f32_to_fp16(x) != h || muse_f32_to_fp16(x * 0.9999999f) != h || muse_f32_to_fp16(-x) != (h | 0x8000);
+    }
+    report("16-bit floats on the CPU", wrong, 0, "wrong");
+}
+
+/* The output layer with a made-up matrix: the file with 1 bit per weight and the three kernels */
+static void test_output_layer(uint32_t N, uint32_t K) {
+    enum { TOKENS = 9, BEST = 192, MAX_BEST = BEST + 64 };
+    size_t row = muse_ggml_row_bytes(MUSE_T_IQ3_S, K);
+    uint8_t *W = gpu_alloc(N * row);
+    random_matrix(MUSE_T_IQ3_S, W, N * row);
+
+    /* a file with only this matrix, and what muse_gguf_open would say about it */
+    char path[] = "build/test_XXXXXX", copy[64];
+    muse_gguf_tensor t = { .name = "output.weight", .type = MUSE_T_IQ3_S, .ndims = 2, .dims = { K, N }, .nbytes = N * row };
+    muse_gguf file = { .fd = mkstemp(path), .n_vocab = N, .n_embd = K, .n_tensors = 1, .tensors = &t };
+    snprintf(copy, sizeof(copy), "%s.q1f", path);
+    uint64_t bytes = 0;
+    muse_blk_q1f *W1 = NULL;
+    FILE *in = NULL;
+    if (file.fd >= 0 && write(file.fd, W, N * row) == (ssize_t)(N * row) && muse_build_q1f_file(&file, copy) == 0 &&
+        muse_q1f_valid(&file, copy, &bytes) && bytes == (uint64_t)N * (K / 256) * sizeof(muse_blk_q1f)) in = fopen(copy, "rb");
+    if (in) {
+        W1 = gpu_alloc(bytes);
+        if (fseek(in, sizeof(muse_q1f_header), SEEK_SET) != 0 || fread(W1, 1, bytes, in) != bytes) bytes = 0;
+        fclose(in);
+    }
+    file.n_vocab = t.dims[1] = N - 1; /* the copy belongs to another matrix now */
+    int ok = in && bytes && !muse_q1f_valid(&file, copy, NULL);
+    if (file.fd >= 0) { close(file.fd); unlink(path); unlink(copy); }
+    report("file with 1 bit per weight", !ok, 0, "failed");
+    if (!ok) { drm_rt_free(&rt, W); if (W1) drm_rt_free(&rt, W1); return; }
+
+    act64 *X = gpu_alloc(TOKENS * (K / 64) * sizeof(act64));
+    random_inputs(X, TOKENS * (K / 64));
+    for (uint32_t g = 0; g < TOKENS * (K / 64); g++) {
+        int sum = 0;
+        for (int i = 0; i < 64; i++) sum += X[g].q[i];
+        X[g].sum_x = (float)sum * X[g].scale;
+    }
+    float *H = gpu_random(TOKENS * K, 0, 1);
+    double *rough = malloc((size_t)N * TOKENS * sizeof(double)), *exact = malloc((size_t)N * TOKENS * sizeof(double));
+    #pragma omp parallel for
+    for (uint32_t r = 0; r < N; r++) {
+        float w[8192];
+        muse_dequant_row(MUSE_T_IQ3_S, W + r * row, w, K);
+        for (uint32_t b = 0; b < TOKENS; b++) {
+            double sum = 0;
+            for (uint32_t i = 0; i < K; i++) sum += (double)w[i] * H[b * K + i];
+            exact[(size_t)b * N + r] = sum;
+        }
+        for (uint32_t g = 0; g < K; g += 64) { /* all 64 weights get their mean size */
+            double size = 0;
+            for (int i = 0; i < 64; i++) size += fabs(w[g + i]) / 64;
+            for (int i = 0; i < 64; i++) w[g + i] = (float)(w[g + i] >= 0 ? size : -size);
+        }
+        for (uint32_t b = 0; b < TOKENS; b++) rough[(size_t)b * N + r] = dot(w, X + b * (K / 64), K);
+    }
+
+    /* 1. rough values: all of the first 4096 tokens, then the best of every 32 */
+    uint32_t groups = (N + 255) / 256, M = 4096 + (groups - 16) * 8;
+    float *value = gpu_alloc((TOKENS + 1) * M * sizeof(float));
+    uint32_t *id = gpu_alloc(TOKENS * M * sizeof(uint32_t));
+    struct { void *W, *X, *value, *id; uint32_t N, K, B; } a = { W1, X, value, id, N, K, TOKENS };
+    run("lm_head_q1f_top", groups, 1, 256, &a, sizeof(a));
+    double mx = 0;
+    for (uint32_t b = 0; b < TOKENS; b++) {
+        const double *want = rough + (size_t)b * N;
+        double sq = 0;
+        for (uint32_t r = 0; r < N; r++) sq += want[r] * want[r];
+        double rms = sqrt(sq / N);
+        for (uint32_t i = 0; i < M; i++) {
+            uint32_t got = id[b * M + i], first = i, count = 1;
+            if (i >= 4096) { first = 4096 + (i - 4096) / 8 * 256 + i % 8; count = 32; }
+            double best = -INFINITY;
+            for (uint32_t r = first; r < first + count * 8 && r < N; r += 8) best = fmax(best, want[r]);
+            int in_place = got >= first && got < first + count * 8 && (got - first) % 8 == 0 && got < N;
+            double e = in_place ? fmax(fabs(value[b * M + i] - want[got]), fabs(want[got] - best)) / rms : INFINITY;
+            if (!(e <= mx)) mx = e;
+        }
+    }
+    report("lm_head_q1f_top", mx, 3e-3, "error / rms"); /* the mean sizes are 16-bit floats */
+    check_untouched(value + TOKENS * M, M);
+
+    /* 2. the best of these */
+    uint32_t *best = gpu_alloc(TOKENS * 512 * sizeof(uint32_t)), *count = gpu_alloc(TOKENS * sizeof(uint32_t));
+    struct { void *value, *id, *best, *count; uint32_t M, B, target; } s = { value, id, best, count, M, TOKENS, BEST };
+    run("lm_select_top_pairs", 1, TOKENS, 256, &s, sizeof(s));
+    int missing = 0;
+    float *sorted = malloc(M * sizeof(float));
+    for (uint32_t b = 0; b < TOKENS; b++) {
+        memcpy(sorted, value + b * M, M * sizeof(float));
+        qsort(sorted, M, sizeof(float), by_size);
+        if (count[b] < BEST || count[b] > MAX_BEST) { missing++; continue; }
+        for (uint32_t i = 0; i < M; i++) {
+            int times = 0;
+            for (uint32_t c = 0; c < count[b]; c++) times += best[b * 512 + c] == id[b * M + i];
+            if (times > 1 || (times == 0 && value[b * M + i] >= sorted[BEST - 1])) missing++;
+        }
+    }
+    report("lm_select_top_pairs", missing, 0, "missing or twice");
+
+    /* 3. their exact values, and those of the control tokens and of one more token */
+    int32_t *more = gpu_alloc(TOKENS * sizeof(int32_t));
+    for (uint32_t b = 0; b < TOKENS; b++) more[b] = b == 0 ? -1 : b == 1 ? (int32_t)N : (int32_t)(N - b);
+    uint32_t *out_id = gpu_alloc(TOKENS * 512 * sizeof(uint32_t)), *out_count = gpu_alloc(TOKENS * sizeof(uint32_t));
+    float *out = gpu_alloc(TOKENS * 512 * sizeof(float));
+    struct { void *W, *H, *best, *count, *more, *out_id, *out, *out_count; uint32_t N, K, B, max; }
+        e = { W, H, best, count, more, out_id, out, out_count, N, K, TOKENS, MAX_BEST };
+    run("lm_head_stage2_iq3s", (MAX_BEST + 33 + 7) / 8, TOKENS, 256, &e, sizeof(e));
+    float got[512];
+    double want[512], worst = 0;
+    for (uint32_t b = 0; b < TOKENS; b++) {
+        uint32_t control = N > 200000 ? 32 : 0, n = count[b] + control + (b > 1);
+        int same = out_count[b] == n && n <= 512;
+        for (uint32_t i = 0; i < n && same; i++) {
+            uint32_t r = i < count[b] ? best[b * 512 + i] : i < count[b] + control ? 200000 + i - count[b] : (uint32_t)more[b];
+            same = out_id[b * 512 + i] == r;
+            got[i] = out[b * 512 + i];
+            want[i] = exact[(size_t)b * N + r];
+        }
+        double err = same ? floats_error(got, want, n) : INFINITY;
+        if (!(err <= worst)) worst = err;
+    }
+    report("lm_head_stage2_iq3s", worst, 1e-5, "error / rms");
+
+    drm_rt_free(&rt, W); drm_rt_free(&rt, W1); drm_rt_free(&rt, X); drm_rt_free(&rt, H); drm_rt_free(&rt, value);
+    drm_rt_free(&rt, id); drm_rt_free(&rt, best); drm_rt_free(&rt, count); drm_rt_free(&rt, more);
+    drm_rt_free(&rt, out_id); drm_rt_free(&rt, out_count); drm_rt_free(&rt, out);
+    free(rough); free(exact); free(sorted);
+}
+
 static void test_matrix(int f, muse_gguf *model) {
     uint32_t type = formats[f].type, N = 1000, K = 6656;
     const muse_gguf_tensor *t = NULL;
@@ -634,6 +776,9 @@ int main(int argc, char **argv) {
     test_repack();
     test_quant_f16();
     for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) test_matrix((int)f, path ? &model : NULL);
+    test_half();
+    test_output_layer(202048, 512); /* all tokens of the model, but shorter rows */
+    test_output_layer(5000, 6656);
     if (path) muse_gguf_close(&model);
     drm_rt_shutdown(&rt);
     if (bad) printf("%d WRONG\n", bad);

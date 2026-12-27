@@ -84,6 +84,34 @@ int  muse_gguf_read_tensor(const muse_gguf *g, const muse_gguf_tensor *t, void *
 /* Turn one row of k weights into floats, on the CPU */
 void muse_dequant_row(uint32_t ggml_type, const void *src, float *dst, int64_t k);
 
-float muse_fp16_to_f32(uint16_t h);
+/* 16-bit floats */
+float    muse_fp16_to_f32(uint16_t h);
+uint16_t muse_f32_to_fp16(float x);
+
+/* The output layer first needs only rough values, from a copy of output.weight with 1 bit per weight
+ * (see kernels/lm_head.cl). The copy goes into a file of its own, which starts with this header. */
+typedef struct {
+    uint16_t d[4];    /* mean size of 64 weights each, as 16-bit floats */
+    uint32_t bits[8]; /* 256 signs, 1 = positive */
+} muse_blk_q1f;
+
+#define MUSE_Q1F_MAGIC 0x3146314Du /* "M1F1" */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t n_vocab;
+    uint32_t n_embd;
+    uint32_t output_type;
+    uint32_t reserved;
+    uint64_t output_gguf_off;
+    uint64_t q1f_bytes;
+    uint64_t pad[4];
+} muse_q1f_header;
+
+/* Write that file */
+int  muse_build_q1f_file(const muse_gguf *g, const char *q1f_path);
+/* Check that the file belongs to this model. out_bytes: size without the header. */
+bool muse_q1f_valid(const muse_gguf *g, const char *q1f_path, uint64_t *out_bytes);
 
 #endif /* MUSE_GGUF_H */

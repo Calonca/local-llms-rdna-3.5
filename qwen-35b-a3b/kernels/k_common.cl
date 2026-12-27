@@ -55,11 +55,6 @@ typedef struct {
 
 typedef struct {
     uint16_t d[4];
-    uint32_t bits[8];
-} blk_q1f;
-
-typedef struct {
-    uint16_t d[4];
     uint16_t m[4];
     uint32_t qs[16];
 } blk_q2f;

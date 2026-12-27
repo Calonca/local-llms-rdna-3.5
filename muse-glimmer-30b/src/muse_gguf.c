@@ -10,6 +10,27 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
+/* Values too large become the largest number */
+uint16_t muse_f32_to_fp16(float x) {
+    uint32_t f;
+    memcpy(&f, &x, 4);
+    uint32_t s = (f >> 16) & 0x8000u;
+    int32_t  e = (int32_t)((f >> 23) & 0xFFu) - 127 + 15;
+    uint32_t m = f & 0x7FFFFFu;
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)s;
+        m |= 0x800000u;
+        uint32_t shift = (uint32_t)(14 - e);
+        uint32_t rb = 1u << (shift - 1);
+        return (uint16_t)(s | ((m + rb) >> shift));
+    } else if (e >= 31) {
+        return (uint16_t)(s | 0x7BFFu);
+    }
+    uint32_t h = s + ((uint32_t)e << 10) + ((m + 0x1000u) >> 13); /* + because rounding up can reach the next power of 2 */
+    if ((h & 0x7C00u) == 0x7C00u) h = s | 0x7BFFu;
+    return (uint16_t)h;
+}
+
 float muse_fp16_to_f32(uint16_t h) {
     uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
     uint32_t e = (h >> 10) & 0x1Fu;
@@ -769,4 +790,130 @@ void muse_dequant_row(uint32_t ggml_type, const void *src, float *dst, int64_t k
         memset(dst, 0, (size_t)k * sizeof(float));
         return;
     }
+}
+
+/* ---------------- A copy of output.weight with 1 bit per weight ---------------- */
+
+enum { MAX_EMBD = 8192 };
+
+static void pack_row_q1f(const float *w, uint32_t k, muse_blk_q1f *out) {
+    uint32_t nb = k / 256u;
+    for (uint32_t b = 0; b < nb; b++) {
+        const float *p = w + (size_t)b * 256u;
+        muse_blk_q1f *dst = &out[b];
+        for (uint32_t g = 0; g < 4u; g++) {
+            const float *pg = p + g * 64u;
+            float sum_abs = 0.0f;
+            uint32_t b0 = 0u, b1 = 0u;
+            for (uint32_t j = 0; j < 32u; j++) {
+                float v = pg[j];
+                sum_abs += fabsf(v);
+                if (v >= 0.0f) b0 |= (1u << j);
+            }
+            for (uint32_t j = 0; j < 32u; j++) {
+                float v = pg[j + 32u];
+                sum_abs += fabsf(v);
+                if (v >= 0.0f) b1 |= (1u << j);
+            }
+            dst->d[g] = muse_f32_to_fp16(sum_abs * (1.0f / 64.0f));
+            dst->bits[g * 2u + 0u] = b0;
+            dst->bits[g * 2u + 1u] = b1;
+        }
+    }
+}
+
+/* The matrix must have the size that the header of the model gives */
+static const muse_gguf_tensor *find_output(const muse_gguf *g) {
+    const muse_gguf_tensor *t = muse_gguf_find(g, "output.weight");
+    if (t && t->ndims == 2 && t->dims[0] == g->n_embd && t->dims[1] == g->n_vocab &&
+        g->n_embd % 256u == 0 && g->n_embd <= MAX_EMBD) return t;
+    fprintf(stderr, "[muse_gguf] no usable output.weight\n");
+    return NULL;
+}
+
+bool muse_q1f_valid(const muse_gguf *g, const char *q1f_path, uint64_t *out_bytes) {
+    const muse_gguf_tensor *tout = find_output(g);
+    if (!tout) return false;
+    int fd = open(q1f_path, O_RDONLY);
+    if (fd < 0) return false;
+    muse_q1f_header hdr;
+    ssize_t n = read(fd, &hdr, sizeof(hdr));
+    struct stat st;
+    int sok = fstat(fd, &st);
+    close(fd);
+    if (n != (ssize_t)sizeof(hdr) || sok != 0) return false;
+    uint64_t expect = (uint64_t)g->n_vocab * (g->n_embd / 256u) * sizeof(muse_blk_q1f);
+    if (hdr.magic != MUSE_Q1F_MAGIC || hdr.version != 1u) return false;
+    if (hdr.n_vocab != g->n_vocab || hdr.n_embd != g->n_embd) return false;
+    if (hdr.output_type != tout->type || hdr.output_gguf_off != g->data_offset + tout->offset) return false;
+    if (hdr.q1f_bytes != expect || (uint64_t)st.st_size != sizeof(hdr) + expect) return false;
+    if (out_bytes) *out_bytes = expect;
+    return true;
+}
+
+int muse_build_q1f_file(const muse_gguf *g, const char *q1f_path) {
+    const muse_gguf_tensor *tout = find_output(g);
+    if (!tout) return -1;
+    uint32_t nv = g->n_vocab, k = g->n_embd;
+    size_t row_in_bytes  = muse_ggml_row_bytes(tout->type, k);
+    size_t row_out_bytes = (k / 256u) * sizeof(muse_blk_q1f);
+    uint64_t q1f_bytes   = (uint64_t)nv * row_out_bytes;
+
+    char tmp_path[512];
+    int len = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", q1f_path, (int)getpid());
+    if (len < 0 || (size_t)len >= sizeof(tmp_path)) { fprintf(stderr, "[muse_gguf] path too long\n"); return -1; }
+    int out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out_fd < 0) { perror("muse_build_q1f_file open"); return -1; }
+
+    muse_q1f_header hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = MUSE_Q1F_MAGIC;
+    hdr.version = 1u;
+    hdr.n_vocab = nv;
+    hdr.n_embd  = k;
+    hdr.output_type = tout->type;
+    hdr.output_gguf_off = g->data_offset + tout->offset;
+    hdr.q1f_bytes = q1f_bytes;
+    if (write(out_fd, &hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) { close(out_fd); unlink(tmp_path); return -1; }
+
+    /* 1024 rows at a time, to need little memory */
+    const uint32_t BATCH = 1024u;
+    uint8_t *in_buf  = malloc(BATCH * row_in_bytes);
+    uint8_t *out_buf = malloc(BATCH * row_out_bytes);
+    if (!in_buf || !out_buf) { free(in_buf); free(out_buf); close(out_fd); unlink(tmp_path); return -1; }
+
+    uint64_t base_off = g->data_offset + tout->offset;
+    for (uint32_t r0 = 0; r0 < nv; r0 += BATCH) {
+        uint32_t rn = (nv - r0 < BATCH) ? (nv - r0) : BATCH;
+        size_t need = (size_t)rn * row_in_bytes;
+        uint8_t *p = in_buf;
+        uint64_t off = base_off + (uint64_t)r0 * row_in_bytes;
+        size_t rem = need;
+        while (rem > 0) {
+            ssize_t nr = pread(g->fd, p, rem, (off_t)off);
+            if (nr <= 0) { free(in_buf); free(out_buf); close(out_fd); unlink(tmp_path); return -1; }
+            p += nr; off += (uint64_t)nr; rem -= (size_t)nr;
+        }
+        #pragma omp parallel for schedule(static) num_threads(4)
+        for (uint32_t r = 0; r < rn; r++) {
+            float frow[MAX_EMBD];
+            muse_dequant_row(tout->type, in_buf + (size_t)r * row_in_bytes, frow, k);
+            pack_row_q1f(frow, k, (muse_blk_q1f *)(out_buf + (size_t)r * row_out_bytes));
+        }
+        size_t wneed = (size_t)rn * row_out_bytes;
+        const uint8_t *wp = out_buf;
+        while (wneed > 0) {
+            ssize_t nw = write(out_fd, wp, wneed);
+            if (nw <= 0) { free(in_buf); free(out_buf); close(out_fd); unlink(tmp_path); return -1; }
+            wp += nw; wneed -= (size_t)nw;
+        }
+    }
+
+    free(in_buf);
+    free(out_buf);
+    close(out_fd);
+    if (rename(tmp_path, q1f_path) != 0) { perror("rename q1f"); unlink(tmp_path); return -1; }
+    fprintf(stderr, "[muse_gguf] wrote %s (%.1f MiB)\n",
+            q1f_path, (double)q1f_bytes / (1024.0 * 1024.0));
+    return 0;
 }

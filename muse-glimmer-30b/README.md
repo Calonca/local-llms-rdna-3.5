@@ -36,7 +36,7 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 
 | File | What it does |
 |---|---|
-| `src/muse_gguf.c` | reads the GGUF header, loads tensors, turns weights into floats on the CPU |
+| `src/muse_gguf.c` | reads the GGUF header, loads tensors, turns weights into floats on the CPU, makes the 1-bit copy of the output matrix |
 | `src/muse_tok.c` | cuts text into pieces the way Muse expects, and knows its special tokens |
 | `src/muse_info.c` | prints the contents of a model file, or the tokens of a text |
 | `src/test_kernels.c` | compares the kernels with the CPU |
@@ -49,6 +49,7 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 | `kernels/attention.cl` | attention for one token, and for up to 16 tokens at the start of a text |
 | `kernels/attention_few.cl` | the same for 2 to 16 tokens later in a text |
 | `kernels/attention_wmma.cl` | the same for more than 16 tokens |
+| `kernels/lm_head.cl` | the output layer: finds the most likely next tokens |
 | `kernels/common.cl` | layout of the stored keys and values, SiLU |
 | `kernels/norms.cl` | normalization, the residual sum, position rotation, storing keys and values |
 
