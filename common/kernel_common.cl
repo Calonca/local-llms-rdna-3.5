@@ -118,6 +118,12 @@ typedef struct {
     uint32_t qs[16]; /* 64 signed int8 quants */
 } act_q8_64;
 
+/* 256 weights with 1 bit each, 1 = positive. One 16-bit float scale per 64: their mean size. */
+typedef struct {
+    uint16_t d[4];
+    uint32_t bits[8];
+} blk_q1f;
+
 /* Shared Wave32 helper: quantize 64 floats in LDS directly into one act_q8_64 block */
 static inline void quant_l64_to_act_q8(__local const float *src64, __global act_q8_64 *dst, uint32_t lane) {
     float v0 = src64[lane];
