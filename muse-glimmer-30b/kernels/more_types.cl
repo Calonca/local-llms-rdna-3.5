@@ -6,8 +6,6 @@
  *   dec16_T(blk, ib32, part, grid, &sc, &mn)   16 signed weights of its half `part`
  * A weight is d * sc * w - dm * mn. */
 
-typedef uint32_t u32_a2 __attribute__((aligned(2)));
-
 static inline uint32_t mt_u32(__global const uint8_t *p) { return *(const __global u32_a2 *)p; }
 
 static inline int32_t sum_q8_16(uint4_t x) {

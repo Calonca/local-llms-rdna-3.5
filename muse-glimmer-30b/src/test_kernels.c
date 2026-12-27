@@ -267,18 +267,55 @@ static void random_inputs(act64 *x, size_t groups) {
     }
 }
 
+/* Inputs in the order of kernels/gemm_wmma256.cl. Every 256 values of a token have one scale. */
+typedef struct { int8_t *q; float *scale; } wide_inputs;
+
+static wide_inputs to_wide(const act64 *x, uint32_t K, uint32_t tokens) {
+    wide_inputs w = { gpu_alloc(K * tokens), gpu_alloc(K / 256 * tokens * sizeof(float)) };
+    for (uint32_t t = 0; t < tokens; t++) {
+        for (uint32_t i = 0; i < K; i++) w.q[(i / 16 * tokens + t) * 16 + i % 16] = x[t * (K / 64) + i / 64].q[i % 64];
+        for (uint32_t i = 0; i < K / 256; i++) w.scale[i * tokens + t] = x[t * (K / 64) + i * 4].scale;
+    }
+    return w;
+}
+
+static void test_repack(void) {
+    enum { TOKENS = 97 };
+    act64 *X = gpu_alloc(TOKENS * (D / 64) * sizeof(act64));
+    random_inputs(X, TOKENS * (D / 64));
+    wide_inputs w = to_wide(X, D, TOKENS); /* only for the memory */
+    memset(w.q, 0, D * TOKENS);
+    memset(w.scale, 0, D / 256 * TOKENS * sizeof(float));
+    struct { void *in, *q, *scale; uint32_t K, B; } a = { X, w.q, w.scale, D, TOKENS };
+    run("repack_q8_64_to_256", (TOKENS + 31) / 32, D / 256, 32, &a, sizeof(a));
+    double mx = 0;
+    for (uint32_t t = 0; t < TOKENS; t++) {
+        for (uint32_t i = 0; i < D; i++) {
+            const act64 *x = X + t * (D / 64) + i / 256 * 4; /* the new scale is the largest of four */
+            double scale = fmax(fmax(x[0].scale, x[1].scale), fmax(x[2].scale, x[3].scale));
+            double e = fabs(w.q[(i / 16 * TOKENS + t) * 16 + i % 16] - x[i / 64 % 4].q[i % 64] * x[i / 64 % 4].scale / scale);
+            if (w.scale[i / 256 * TOKENS + t] != (float)scale) e = INFINITY;
+            if (!(e <= mx)) mx = e;
+        }
+    }
+    report("repack_q8_64_to_256", mx, 0.51, "error in 8-bit steps");
+    drm_rt_free(&rt, X); drm_rt_free(&rt, w.q); drm_rt_free(&rt, w.scale);
+}
+
 /* The kernels for many tokens, on the first rows of a matrix. The last groups of rows and of tokens
  * are not full. */
-static void test_many(int f, const uint8_t *W, uint32_t N, uint32_t K) {
-    static const struct { const char *kernel; uint32_t tokens, rows; } sizes[] = {
-        { "dense_wmma128_%s", 17, 64 }, { "dense_wmma128_%s", 96, 64 } };
-    enum { MAXB = 96 };
+static void test_many(int f, const uint8_t *W, uint32_t N, uint32_t K, int wide) {
+    static const struct { const char *kernel; uint32_t tokens, rows; int wide; } sizes[] = {
+        { "dense_wmma128_%s", 17, 64, 0 }, { "dense_wmma128_%s", 96, 64, 0 },
+        { "dense_wmma256_s256_%s", 97, 32, 1 }, { "dense_wmma256_s256_%s", 256, 32, 1 } };
+    const uint32_t MAXB = wide ? 256 : 96;
     size_t row = muse_ggml_row_bytes(formats[f].type, K), extra = N;
     if (N > 100) N = 100;
     act64 *X = gpu_alloc(MAXB * (K / 64) * sizeof(act64));
     float *Y = gpu_alloc((MAXB * N + extra) * sizeof(float));
     double *want = malloc(MAXB * N * sizeof(double));
     random_inputs(X, MAXB * (K / 64));
+    for (uint32_t g = 0; wide && g < MAXB * (K / 64); g++) X[g].scale = X[g & ~3u].scale;
     #pragma omp parallel for
     for (uint32_t r = 0; r < N; r++) {
         float *w = malloc(K * sizeof(float));
@@ -287,13 +324,21 @@ static void test_many(int f, const uint8_t *W, uint32_t N, uint32_t K) {
         free(w);
     }
     for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
-        uint32_t tokens = sizes[s].tokens;
+        if (sizes[s].wide != wide) continue;
+        uint32_t tokens = sizes[s].tokens, groups = (N + sizes[s].rows - 1) / sizes[s].rows;
         char name[64], label[80];
         snprintf(name, sizeof(name), sizes[s].kernel, formats[f].name);
         snprintf(label, sizeof(label), "%s, %u tokens", name, tokens);
         memset(Y, 0, (MAXB * N + extra) * sizeof(float));
-        struct { const void *W, *X; void *Y; uint32_t N, K, B; } a = { W, X, Y, N, K, tokens };
-        run(name, (N + sizes[s].rows - 1) / sizes[s].rows, 1, 256, &a, sizeof(a));
+        if (wide) {
+            wide_inputs x = to_wide(X, K, tokens);
+            struct { const void *W, *q, *scale; void *Y; uint32_t N, K, B; } a = { W, x.q, x.scale, Y, N, K, tokens };
+            run(name, groups, 1, 256, &a, sizeof(a));
+            drm_rt_free(&rt, x.q); drm_rt_free(&rt, x.scale);
+        } else {
+            struct { const void *W, *X; void *Y; uint32_t N, K, B; } a = { W, X, Y, N, K, tokens };
+            run(name, groups, 1, 256, &a, sizeof(a));
+        }
         check_floats(label, Y, want, tokens * N, 1e-4);
         check_untouched(Y + tokens * N, extra);
     }
@@ -350,7 +395,7 @@ static void test_matrix(int f, muse_gguf *model) {
         run(name, groups, 1, 256, &b, sizeof(b));
         check_act64(skip ? "  skipping small gates" : name, Yq, mid, groups * 64);
     }
-    if (formats[f].many) test_many(f, W, N, K);
+    for (int wide = 0; wide < 2 && formats[f].many; wide++) test_many(f, W, N, K, wide);
     drm_rt_free(&rt, W); drm_rt_free(&rt, X); drm_rt_free(&rt, Y); drm_rt_free(&rt, Yq);
     free(tmp); free(want); free(mid);
 }
@@ -371,6 +416,7 @@ int main(int argc, char **argv) {
     test_norms();
     test_keys_values(1);
     test_keys_values(0);
+    test_repack();
     for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) test_matrix((int)f, path ? &model : NULL);
     if (path) muse_gguf_close(&model);
     drm_rt_shutdown(&rt);
