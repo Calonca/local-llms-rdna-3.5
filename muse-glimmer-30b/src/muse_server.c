@@ -631,7 +631,8 @@ int main(int argc, char **argv) {
     }
     if (!file) usage(argv[0]);
 
-    struct sigaction sa = { .sa_handler = on_signal };
+    /* SA_RESTART: a signal must not end the wait for the graphics card, which still uses the memory */
+    struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
