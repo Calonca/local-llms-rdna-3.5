@@ -39,7 +39,7 @@ TEST_SRCS := src/test_kernels.c src/muse_gguf.c $(COMMON)/drm_rt.c $(COMMON)/hsa
 build/test_kernels: $(TEST_SRCS) src/test_common.h src/muse_gguf.h $(COMMON)/hsa_rt.h $(COMMON)/iq_tables.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(TEST_SRCS) -o $@ -lm -ldl -lpthread
 
-ENGINE_SRCS := src/muse_load.c src/muse_gguf.c $(COMMON)/drm_rt.c $(COMMON)/hsa_rt.c
+ENGINE_SRCS := src/muse_load.c src/muse_forward.c src/muse_gguf.c $(COMMON)/drm_rt.c $(COMMON)/hsa_rt.c
 ENGINE_HDRS := src/muse_engine.h src/muse_engine_int.h src/muse_gguf.h $(COMMON)/hsa_rt.h $(COMMON)/iq_tables.h
 
 build/test_engine: src/test_engine.c src/test_common.h $(ENGINE_SRCS) $(ENGINE_HDRS) | build

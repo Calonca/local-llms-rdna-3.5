@@ -2,7 +2,7 @@
 
 This folder will hold an engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. It arrives in small parts. **It cannot run the model yet.**
 
-What is here now: the code that reads the model file, the tokenizer, a small program that shows both, the kernels for the graphics card, and the part of the engine that loads a model, each with a test. Nothing calls the kernels yet, except the test.
+What is here now: the code that reads the model file, the tokenizer, a small program that shows both, the kernels for the graphics card, and the parts of the engine that load a model and run its layers for one token, each with a test.
 
 `make` also compiles the kernels, so it needs `clang`, `ld.lld` and `llvm-readelf`. The small program alone needs only a C compiler: `make build/muse_info`.
 
@@ -42,6 +42,7 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 | `src/muse_tok.c` | cuts text into pieces the way Muse expects, and knows its special tokens |
 | `src/muse_info.c` | prints the contents of a model file, or the tokens of a text |
 | `src/muse_load.c` | loads a model into graphics memory |
+| `src/muse_forward.c` | runs the layers of the model, for now one token at a time |
 | `src/test_kernels.c` | compares the kernels with the CPU |
 | `src/test_engine.c` | writes a small made-up model and tests the engine with it |
 | `kernels/gemv_decode.cl` | a matrix times the inputs of one token, for IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, Q4_K and Q3_K |
