@@ -1,13 +1,19 @@
 # Muse Glimmer 1.5 30B
 
-This folder will hold an engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. It arrives in small parts. **It cannot run the model yet.**
+An engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. It arrives in small parts. So far there is a program that answers one prompt. A server and faster writing with a draft model are not here yet.
 
-What is here now: the code that reads the model file, the tokenizer, a small program that shows both, the kernels for the graphics card, and the parts of the engine that load a model and run its layers, each with a test.
-
-`make` also compiles the kernels, so it needs `clang`, `ld.lld` and `llvm-readelf`. The small program alone needs only a C compiler: `make build/muse_info`.
+`make` also compiles the kernels, so it needs `clang`, `ld.lld` and `llvm-readelf`.
 
 ```bash
 make
+build/muse_run Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf "Why is the sky blue?"
+```
+
+The first run writes a small file next to the model, with 1 bit per weight of the output matrix. The model reasons before it answers. `--effort low`, `medium`, `high` or `xhigh` sets how much, and `--reasoning` prints it. `low` is the default here; the model's own default is `xhigh`. `build/muse_run` without a prompt lists all options.
+
+`build/muse_info` shows what a model file contains. It needs only a C compiler: `make build/muse_info`.
+
+```bash
 build/muse_info Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf
 ```
 
@@ -51,6 +57,7 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 |---|---|
 | `src/muse_gguf.c` | reads the GGUF header, loads tensors, turns weights into floats on the CPU, makes the 1-bit copy of the output matrix |
 | `src/muse_tok.c` | cuts text into pieces the way Muse expects, and knows its special tokens |
+| `src/muse_run.c` | answers one prompt |
 | `src/muse_info.c` | prints the contents of a model file, or the tokens of a text |
 | `src/muse_load.c` | loads a model into graphics memory |
 | `src/muse_forward.c` | runs the layers of the model, for up to 256 tokens at once |
