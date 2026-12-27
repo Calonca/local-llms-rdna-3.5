@@ -2,7 +2,7 @@
 COMMON  := ../common
 
 CC      ?= gcc
-CFLAGS  ?= -O3 -march=native -Wall -Wextra
+CFLAGS  ?= -O3 -march=native -fopenmp -Wall -Wextra
 CPPFLAGS += -Isrc -I$(COMMON)
 
 GPU_ARCH  ?= gfx1150

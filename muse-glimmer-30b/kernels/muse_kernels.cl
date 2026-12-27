@@ -6,3 +6,4 @@
 #include "norms.cl"
 #include "gemv_decode.cl"
 #include "more_types.cl"
+#include "gemm_wmma128.cl"

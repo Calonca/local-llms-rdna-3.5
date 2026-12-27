@@ -50,7 +50,7 @@ static void run(const char *name, uint32_t gx, uint32_t gy, uint16_t wx, const v
 
 static void report(const char *name, double err, double limit, const char *unit) {
     int ok = err <= limit; /* false for NaN */
-    printf("%-28s %-22s %.1e  %s\n", name, unit, err, ok ? "ok" : "WRONG");
+    printf("%-36s %-22s %.1e  %s\n", name, unit, err, ok ? "ok" : "WRONG");
     if (!ok) bad++;
 }
 
@@ -63,6 +63,13 @@ static void check_floats(const char *name, const float *got, const double *want,
         sq += want[i] * want[i];
     }
     report(name, mx / sqrt(sq / (double)n), limit, "error / rms");
+}
+
+/* A kernel must not write behind its output */
+static void check_untouched(const float *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] != 0) { report("  behind the output", fabs(p[i]), 0, "changed"); return; }
+    }
 }
 
 /* Rounding to 8 bits may be wrong by half a step, and a bit more from the floats before it.
@@ -217,12 +224,14 @@ static void test_keys_values(int swa) {
     free(want);
 }
 
-/* ffn: 1 if there is also a kernel for the feed-forward part, 2 if that one uses gate_thresh */
-static const struct { uint32_t type; const char *name; int ffn; } formats[] = {
-    { MUSE_T_IQ2_XXS, "iq2xxs", 2 }, { MUSE_T_IQ2_S, "iq2s", 2 }, { MUSE_T_IQ3_XXS, "iq3xxs", 2 },
-    { MUSE_T_IQ3_S, "iq3s", 2 }, { MUSE_T_Q4_K, "q4k", 1 }, { MUSE_T_Q3_K, "q3k", 1 },
-    { MUSE_T_IQ2_XS, "iq2xs", 0 }, { MUSE_T_Q2_K, "q2k", 0 }, { MUSE_T_Q2_0, "q20", 0 }, { MUSE_T_IQ1_S, "iq1s", 0 },
-    { MUSE_T_IQ1_M, "iq1m", 0 }, { MUSE_T_IQ4_XS, "iq4xs", 0 }, { MUSE_T_Q8_0, "q80", 0 } };
+/* ffn: 1 if there is also a kernel for the feed-forward part, 2 if that one uses gate_thresh.
+ * many: 1 if there are kernels for many tokens. */
+static const struct { uint32_t type; const char *name; int ffn, many; } formats[] = {
+    { MUSE_T_IQ2_XXS, "iq2xxs", 2, 1 }, { MUSE_T_IQ2_S, "iq2s", 2, 1 }, { MUSE_T_IQ3_XXS, "iq3xxs", 2, 1 },
+    { MUSE_T_IQ3_S, "iq3s", 2, 1 }, { MUSE_T_Q4_K, "q4k", 1, 1 }, { MUSE_T_Q3_K, "q3k", 1, 0 },
+    { MUSE_T_IQ2_XS, "iq2xs", 0, 0 }, { MUSE_T_Q2_K, "q2k", 0, 0 }, { MUSE_T_Q2_0, "q20", 0, 0 },
+    { MUSE_T_IQ1_S, "iq1s", 0, 0 }, { MUSE_T_IQ1_M, "iq1m", 0, 0 }, { MUSE_T_IQ4_XS, "iq4xs", 0, 0 },
+    { MUSE_T_Q8_0, "q80", 0, 0 } };
 
 /* Any bits are valid weights, except in the 16-bit float scales: make those 2^-7 to 2^-5, + or - */
 static void random_matrix(uint32_t type, uint8_t *w, size_t bytes) {
@@ -241,15 +250,55 @@ static void random_matrix(uint32_t type, uint8_t *w, size_t bytes) {
 }
 
 /* Row of a matrix times the inputs */
-static double dot(uint32_t type, const uint8_t *row, const act64 *x, uint32_t k, float *tmp) {
+static double dot(const float *w, const act64 *x, uint32_t k) {
     double sum = 0;
-    muse_dequant_row(type, row, tmp, k);
     for (uint32_t g = 0; g < k / 64; g++) {
         double part = 0;
-        for (int i = 0; i < 64; i++) part += (double)tmp[g * 64 + i] * x[g].q[i];
+        for (int i = 0; i < 64; i++) part += (double)w[g * 64 + i] * x[g].q[i];
         sum += part * x[g].scale;
     }
     return sum;
+}
+
+static void random_inputs(act64 *x, size_t groups) {
+    for (size_t g = 0; g < groups; g++) {
+        x[g].scale = 0.01f * (1.5f + rnd());
+        for (int i = 0; i < 64; i++) x[g].q[i] = (int8_t)(rnd() * 127);
+    }
+}
+
+/* The kernels for many tokens, on the first rows of a matrix. The last groups of rows and of tokens
+ * are not full. */
+static void test_many(int f, const uint8_t *W, uint32_t N, uint32_t K) {
+    static const struct { const char *kernel; uint32_t tokens, rows; } sizes[] = {
+        { "dense_wmma128_%s", 17, 64 }, { "dense_wmma128_%s", 96, 64 } };
+    enum { MAXB = 96 };
+    size_t row = muse_ggml_row_bytes(formats[f].type, K), extra = N;
+    if (N > 100) N = 100;
+    act64 *X = gpu_alloc(MAXB * (K / 64) * sizeof(act64));
+    float *Y = gpu_alloc((MAXB * N + extra) * sizeof(float));
+    double *want = malloc(MAXB * N * sizeof(double));
+    random_inputs(X, MAXB * (K / 64));
+    #pragma omp parallel for
+    for (uint32_t r = 0; r < N; r++) {
+        float *w = malloc(K * sizeof(float));
+        muse_dequant_row(formats[f].type, W + r * row, w, K);
+        for (uint32_t t = 0; t < MAXB; t++) want[t * N + r] = dot(w, X + t * (K / 64), K);
+        free(w);
+    }
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        uint32_t tokens = sizes[s].tokens;
+        char name[64], label[80];
+        snprintf(name, sizeof(name), sizes[s].kernel, formats[f].name);
+        snprintf(label, sizeof(label), "%s, %u tokens", name, tokens);
+        memset(Y, 0, (MAXB * N + extra) * sizeof(float));
+        struct { const void *W, *X; void *Y; uint32_t N, K, B; } a = { W, X, Y, N, K, tokens };
+        run(name, (N + sizes[s].rows - 1) / sizes[s].rows, 1, 256, &a, sizeof(a));
+        check_floats(label, Y, want, tokens * N, 1e-4);
+        check_untouched(Y + tokens * N, extra);
+    }
+    drm_rt_free(&rt, X); drm_rt_free(&rt, Y);
+    free(want);
 }
 
 static void test_matrix(int f, muse_gguf *model) {
@@ -259,7 +308,7 @@ static void test_matrix(int f, muse_gguf *model) {
         const muse_gguf_tensor *c = &model->tensors[i];
         if (c->type == type && strncmp(c->name, "blk.", 4) == 0 && (!t || c->nbytes > t->nbytes)) t = c;
     }
-    if (model && !t) { printf("%-28s not in this file\n", formats[f].name); return; }
+    if (model && !t) { printf("%-36s not in this file\n", formats[f].name); return; }
     if (t) { K = (uint32_t)t->dims[0]; if (t->dims[1] < N) N = (uint32_t)t->dims[1]; }
 
     size_t row = muse_ggml_row_bytes(type, K);
@@ -273,13 +322,13 @@ static void test_matrix(int f, muse_gguf *model) {
         random_matrix(type, W, N * row);
     }
     act64 *X = gpu_alloc(K / 64 * sizeof(act64)), *Yq = gpu_alloc((N / 2 + 63) / 64 * sizeof(act64));
-    for (uint32_t g = 0; g < K / 64; g++) {
-        X[g].scale = 0.01f * (1.5f + rnd());
-        for (int i = 0; i < 64; i++) X[g].q[i] = (int8_t)(rnd() * 127);
-    }
+    random_inputs(X, K / 64);
     float *Y = gpu_alloc(N * sizeof(float)), *tmp = malloc(K * sizeof(float));
     double *want = malloc(N * sizeof(double));
-    for (uint32_t i = 0; i < N; i++) want[i] = dot(type, W + i * row, X, K, tmp);
+    for (uint32_t i = 0; i < N; i++) {
+        muse_dequant_row(type, W + i * row, tmp, K);
+        want[i] = dot(tmp, X, K);
+    }
 
     char name[64];
     snprintf(name, sizeof(name), "dense_gemv_%s", formats[f].name);
@@ -301,6 +350,7 @@ static void test_matrix(int f, muse_gguf *model) {
         run(name, groups, 1, 256, &b, sizeof(b));
         check_act64(skip ? "  skipping small gates" : name, Yq, mid, groups * 64);
     }
+    if (formats[f].many) test_many(f, W, N, K);
     drm_rt_free(&rt, W); drm_rt_free(&rt, X); drm_rt_free(&rt, Y); drm_rt_free(&rt, Yq);
     free(tmp); free(want); free(mid);
 }
