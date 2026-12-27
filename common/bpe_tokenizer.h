@@ -13,6 +13,8 @@ typedef struct bpe_tokenizer bpe_tokenizer;
 typedef struct {
     /* Length in bytes of the first piece of the text (at least 1). */
     size_t (*split)(const uint8_t *text, size_t len);
+    /* Use a piece that is a token by itself as it is, without merging (ignore_merges in tokenizer.json). */
+    bool whole_pieces;
 } bpe_options;
 
 bpe_tokenizer *bpe_load_gguf(const char *gguf_path, bpe_options opts);
