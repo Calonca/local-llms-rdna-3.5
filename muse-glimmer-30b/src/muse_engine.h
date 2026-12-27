@@ -21,4 +21,19 @@ void         muse_engine_free(muse_engine *e);
  * is not calculated again. Returns the number of tokens that were reused, or -1 with a message. */
 int muse_engine_read(muse_engine *e, const int32_t *tokens, uint32_t n);
 
+/* How to pick a token. All zero: always the most likely one. */
+typedef struct {
+    float temperature;    /* 0: the most likely token. Higher: more variety. */
+    int   top_k;          /* only the first k tokens. 0: no limit */
+    float min_p;          /* only tokens with at least this part of the chance of the first one. 0: off */
+    float top_p;          /* only the first tokens that together have this chance. 0 or 1: off */
+    float repeat_penalty; /* above 1: tokens that are in the text already get less likely */
+    int   repeat_last;    /* how many of the last tokens of the text count for that */
+} muse_sampling;
+
+/* Picks the token that comes after the text of the last muse_engine_read. random: any number to start
+ * with, changed by each call. Only the tokens with the highest rough values take part, about 200.
+ * Returns -1, with a message, if no text was read. */
+int32_t muse_engine_next(muse_engine *e, const muse_sampling *s, uint64_t *random);
+
 #endif /* MUSE_ENGINE_H */

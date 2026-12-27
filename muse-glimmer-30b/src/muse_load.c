@@ -58,6 +58,9 @@ static bool find_kernels(muse_engine *e) {
     e->k_join_parts = find_kernel(e, "flash_attn_splitk_reduce_gated_q8", "", &ok);
     e->k_add_norm   = find_kernel(e, "post_norm_add_pre_norm_q8", "", &ok);
     e->k_silu_mul   = find_kernel(e, "silu_mul_quant_q8", "", &ok);
+    e->k_rough      = find_kernel(e, "lm_head_q1f_top", "", &ok);
+    e->k_select     = find_kernel(e, "lm_select_top_pairs", "", &ok);
+    e->k_exact      = find_kernel(e, "lm_head_stage2_iq3s", "", &ok);
     return ok;
 }
 
@@ -174,12 +177,23 @@ static bool work(muse_engine *e, void *out, size_t bytes, bool cpu) {
     return p != NULL;
 }
 
+/* lm_head_q1f_top gives all of the first 4096 tokens, then the best 8 of every 256 */
+static uint32_t n_rough(const muse_engine *e) {
+    uint32_t groups = (e->gguf.n_vocab + 255) / 256;
+    return groups > 16 ? 4096 + (groups - 16) * 8 : groups * 256;
+}
+
 static bool alloc_work(muse_engine *e) {
     const size_t B = MUSE_MAX_BATCH, F = sizeof(float), D = e->D, ff = e->n_ff, q = e->q_dim, kv = e->kv_dim, P = 16 * 32 * MUSE_MAX_PARTS;
     size_t wide = ff > q ? ff : q; /* the widest inputs of a matrix */
     if (D > wide) wide = D;
     e->max_pages = (e->max_ctx + MUSE_PAGE - 1) / MUSE_PAGE;
-    return work(e, &e->ring, (size_t)e->n_window * MUSE_RING_LAYER, false) && work(e, &e->pages, e->max_pages * sizeof(uint64_t), true) &&
+    e->n_rough = n_rough(e);
+    bool ok = work(e, &e->rough, e->n_rough * F, false) && work(e, &e->rough_id, e->n_rough * 4, false) &&
+              work(e, &e->best, 512 * 4, true) && work(e, &e->n_best, 4, true) && work(e, &e->more, 4, true) &&
+              work(e, &e->exact_id, 512 * 4, true) && work(e, &e->exact, 512 * F, true) && work(e, &e->n_exact, 4, true);
+    if (ok) *e->more = -1;
+    return ok && work(e, &e->ring, (size_t)e->n_window * MUSE_RING_LAYER, false) && work(e, &e->pages, e->max_pages * sizeof(uint64_t), true) &&
            work(e, &e->embd, B * D * F, true) && work(e, &e->res, B * D * F, false) && work(e, &e->cur, B * D * F, false) &&
            work(e, &e->x, B * D / 64 * sizeof(muse_act), false) && work(e, &e->attn, B * q / 64 * sizeof(muse_act), false) &&
            work(e, &e->mid, B * ff / 64 * sizeof(muse_act), false) &&
@@ -203,7 +217,9 @@ static bool sizes_fit(const muse_engine *e) {
     const size_t B = e->max_batch, F = sizeof(float);
     bool ok = fits(e, e->ring, (size_t)e->n_window * MUSE_RING_LAYER) && fits(e, e->pages, (size_t)e->max_pages * sizeof(uint64_t)) &&
               fits(e, e->part_o, (size_t)16 * 32 * MUSE_MAX_PARTS * 128 * F) && fits(e, e->part_ml, (size_t)16 * 32 * MUSE_MAX_PARTS * 2 * F) &&
-              fits(e, e->embd, B * e->D * F) && fits(e, e->res, B * e->D * F) && fits(e, e->out, e->D * F);
+              fits(e, e->embd, B * e->D * F) && fits(e, e->res, B * e->D * F) && fits(e, e->out, e->D * F) &&
+              fits(e, e->rough, n_rough(e) * F) && fits(e, e->rough_id, n_rough(e) * 4) && fits(e, e->x, e->D / 64 * sizeof(muse_act)) &&
+              fits(e, e->best, 512 * 4) && fits(e, e->exact_id, 512 * 4) && fits(e, e->exact, 512 * F);
     for (uint32_t il = 0; il < e->gguf.n_layer && ok; il++) {
         const muse_layer *L = &e->layers[il];
         const struct { const muse_mat *m; const muse_act *in; const float *out; } uses[] = {

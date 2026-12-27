@@ -43,6 +43,8 @@ It cannot tell how long a kernel takes on the card, and it does not notice when 
 
 Matrices in five formats have fast kernels for prompts: IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S and Q4_K. The engine also accepts matrices in Q3_K, IQ2_XS, Q2_K, Q2_0, IQ1_S, IQ1_M, IQ4_XS and Q8_0, but reads prompts with them token by token, which is slow.
 
+The output layer does not multiply the whole output matrix. With a copy that has 1 bit per weight it first works out a rough value for every token, and then the exact values of about 200 with the highest ones. The next token is always one of these, or a control token. So the most likely token can be missing. The exact values come from the graphics card if `output.weight` is IQ3_S, as in the model file above, and from the CPU for other formats.
+
 Unlike the Qwen engine, this one reads the GGUF directly, without a packing step.
 
 | File | What it does |
@@ -52,6 +54,7 @@ Unlike the Qwen engine, this one reads the GGUF directly, without a packing step
 | `src/muse_info.c` | prints the contents of a model file, or the tokens of a text |
 | `src/muse_load.c` | loads a model into graphics memory |
 | `src/muse_forward.c` | runs the layers of the model, for up to 256 tokens at once |
+| `src/muse_output.c` | finds the most likely next tokens and picks one |
 | `src/test_kernels.c` | compares the kernels with the CPU |
 | `src/test_engine.c` | writes a small made-up model and tests the engine with it |
 | `test_cpu/cpu_rt.c` | runs the kernels on the CPU, for `make test-cpu` |

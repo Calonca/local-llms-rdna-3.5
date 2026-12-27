@@ -58,6 +58,7 @@ struct muse_engine {
     /* Attention, for layers with a window and for the others */
     int k_window[ATTN_KINDS], k_global[ATTN_KINDS];
     int k_embed, k_store_kv, k_join_parts, k_add_norm, k_silu_mul;
+    int k_rough, k_select, k_exact; /* the output layer */
 
     muse_layer    layers[MUSE_MAX_LAYERS];
     float        *output_norm;
@@ -84,7 +85,15 @@ struct muse_engine {
     float    *part_o, *part_ml;   /* parts of the attention, for up to 16 tokens */
     float    *out;                /* [D], the last layer's output for one token, normalized. For the CPU too. */
 
-    muse_work work[24];
+    /* The output layer (kernels/lm_head.cl) */
+    float    *rough;              /* [n_rough] and which token each value belongs to */
+    uint32_t *rough_id, n_rough;
+    uint32_t *best, *n_best;      /* [512], the tokens with the highest rough values */
+    int32_t  *more;               /* one more token for the exact values; -1: none */
+    uint32_t *exact_id, *n_exact; /* [512] */
+    float    *exact;
+
+    muse_work work[32];
     int       n_work;
 
     /* The text so far */
@@ -100,5 +109,17 @@ int muse_reserve(muse_engine *e, uint32_t n);
  * before pos must be stored already. want_out: also fill `out` and x for the last token.
  * n is at most max_batch. Returns -1, with a message, if a token does not exist or memory runs out. */
 int muse_forward(muse_engine *e, const int32_t *tokens, uint32_t n, uint32_t pos, bool want_out);
+
+/* A token that can come next */
+typedef struct { int32_t id; float logit, chance; } muse_candidate;
+enum { MUSE_MAX_CANDIDATES = 512 };
+
+/* The parts of muse_engine_next. All lists have the most likely token first.
+ * The likely tokens after the last muse_forward with want_out. c has room for MUSE_MAX_CANDIDATES. */
+int     muse_candidates(muse_engine *e, muse_candidate *c);
+void    muse_repeat_penalty(muse_candidate *c, int n, const int32_t *text, uint32_t len, float penalty);
+/* Fills in the chances. Returns how many tokens are left. */
+int     muse_chances(muse_candidate *c, int n, const muse_sampling *s);
+int32_t muse_pick(const muse_candidate *c, int n, uint64_t *random);
 
 #endif /* MUSE_ENGINE_INT_H */
