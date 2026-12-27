@@ -1,0 +1,231 @@
+/* Runs the kernels on the graphics card with made-up inputs and compares the results with the same
+ * calculation on the CPU. Needs no model file.
+ *   test_kernels [kernels.hsaco] */
+#include "hsa_rt.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* 64 inputs of a matrix as 8-bit numbers: act_q8_64 in ../common/kernel_common.cl */
+typedef struct { float scale, sum_x; int8_t q[64]; } act64;
+
+static hsa_ctx rt;
+static int bad;
+
+/* Same numbers in every run, from -1 to 1 */
+static float rnd(void) {
+    static uint32_t s = 12345;
+    s = s * 1664525u + 1013904223u;
+    return (float)((double)s / 2147483648.0 - 1.0);
+}
+
+static void *gpu_alloc(size_t n) {
+    void *p = drm_rt_alloc_fine(&rt, n);
+    if (!p) { fprintf(stderr, "out of graphics memory\n"); exit(1); }
+    memset(p, 0, n);
+    return p;
+}
+
+static float *gpu_random(size_t n, float mid, float range) {
+    float *p = gpu_alloc(n * sizeof(float));
+    for (size_t i = 0; i < n; i++) p[i] = mid + range * rnd();
+    return p;
+}
+
+/* Run one kernel and wait for it. gx and gy count groups of wx work items. */
+static void run(const char *name, uint32_t gx, uint32_t gy, uint16_t wx, const void *args, size_t size) {
+    int k = hsa_rt_find_kernel(&rt, name);
+    if (k < 0) exit(1);
+    if (rt.kernels[k].prv_sz) { /* the GPU start-up sets up no scratch memory: never run these */
+        fprintf(stderr, "%s needs scratch memory\n", name);
+        exit(1);
+    }
+    drm_rt_dispatch(&rt, k, gx * wx, gy, 1, wx, 1, 1, 0, args, size, true);
+    drm_rt_sync(&rt);
+}
+
+static void report(const char *name, double err, double limit, const char *unit) {
+    int ok = err <= limit; /* false for NaN */
+    printf("%-28s %-22s %.1e  %s\n", name, unit, err, ok ? "ok" : "WRONG");
+    if (!ok) bad++;
+}
+
+/* Largest difference, relative to the typical size of the values */
+static void check_floats(const char *name, const float *got, const double *want, size_t n, double limit) {
+    double mx = 0, sq = 0;
+    for (size_t i = 0; i < n; i++) {
+        double e = fabs(got[i] - want[i]);
+        if (!(e <= mx)) mx = e;
+        sq += want[i] * want[i];
+    }
+    report(name, mx / sqrt(sq / (double)n), limit, "error / rms");
+}
+
+/* Rounding to 8 bits may be wrong by half a step, and a bit more from the floats before it.
+ * One scale per `group` values. */
+static double q8_error(const int8_t *q, double scale, const double *want, int group) {
+    double mx = 0, big = 0;
+    for (int i = 0; i < group; i++) {
+        double e = fabs(q[i] * scale - want[i]) / scale;
+        if (!(e <= mx)) mx = e;
+        if (fabs(want[i]) > big) big = fabs(want[i]);
+    }
+    return fabs(scale * 127 / big - 1) < 1e-3 ? mx : INFINITY; /* the scale must fit the largest value */
+}
+
+static void check_act64(const char *name, const act64 *got, const double *want, size_t n) {
+    double mx = 0;
+    for (size_t g = 0; g < n / 64; g++) {
+        double e = q8_error(got[g].q, got[g].scale, want + g * 64, 64), sum = 0;
+        for (int i = 0; i < 64; i++) sum += want[g * 64 + i];
+        if (!(e <= mx)) mx = e;
+        if (!(fabs(got[g].sum_x - sum) < 1e-3 * 127 * got[g].scale)) mx = INFINITY;
+    }
+    report(name, mx, 0.51, "error in 8-bit steps");
+}
+
+/* out = rms_norm(x) * w. w may be NULL. */
+static void rms_norm(double *out, const double *x, const float *w, size_t n, double eps) {
+    double sq = 0;
+    for (size_t i = 0; i < n; i++) sq += x[i] * x[i];
+    double inv = 1 / sqrt(sq / (double)n + eps);
+    for (size_t i = 0; i < n; i++) out[i] = x[i] * inv * (w ? w[i] : 1);
+}
+
+enum { D = 6656, B = 3 };
+
+static void test_quant(void) {
+    float *a = gpu_random(D * B, 0, 3), *b = gpu_random(D * B, 0, 3);
+    act64 *out = gpu_alloc(D / 64 * B * sizeof(act64));
+    double *want = malloc(D * B * sizeof(double));
+
+    struct { void *x, *out; uint32_t K, B; } q = { a, out, D, B };
+    run("quant_x_q8", D / 64, B, 32, &q, sizeof(q));
+    for (int i = 0; i < D * B; i++) want[i] = a[i];
+    check_act64("quant_x_q8", out, want, D * B);
+
+    struct { void *gate, *up, *out; uint32_t K, B; } s = { a, b, out, D, B };
+    run("silu_mul_quant_q8", D / 64, B, 32, &s, sizeof(s));
+    for (int i = 0; i < D * B; i++) want[i] = a[i] / (1 + exp(-(double)a[i])) * b[i];
+    check_act64("silu_mul_quant_q8", out, want, D * B);
+
+    drm_rt_free(&rt, a); drm_rt_free(&rt, b); drm_rt_free(&rt, out); free(want);
+}
+
+static void test_norms(void) {
+    float *in = gpu_random(D * B, 0, 0.1f), *w1 = gpu_random(D, 1, 0.5f), *w2 = gpu_random(D, 1, 0.5f);
+    float *res = gpu_alloc(D * B * 4), *out = gpu_alloc(D * B * 4), *tap = gpu_alloc(D * B * 4);
+    act64 *q8 = gpu_alloc(D / 64 * B * sizeof(act64));
+    double *x = malloc(D * B * 8), *want_res = malloc(D * B * 8), *want = malloc(D * B * 8);
+
+    struct { void *in, *w, *res, *q8; uint32_t D, B; float eps; } e = { in, w1, res, q8, D, B, 1e-5f };
+    run("embed_rms_norm_q8", 1, B, 256, &e, sizeof(e));
+    for (int i = 0; i < D * B; i++) x[i] = in[i];
+    for (int t = 0; t < B; t++) {
+        rms_norm(want_res + t * D, x + t * D, NULL, D, 1e-5);
+        rms_norm(want + t * D, want_res + t * D, w1, D, 1e-5);
+    }
+    check_floats("embed_rms_norm_q8", res, want_res, D * B, 1e-5);
+    check_act64("embed_rms_norm_q8", q8, want, D * B);
+
+    /* goes on with res from above */
+    struct { void *in, *res, *w1, *w2, *q8, *out, *tap; uint32_t D, B; float eps1, eps2; }
+        p = { in, res, w1, w2, q8, out, tap, D, B, 1e-8f, 1e-5f };
+    for (int i = 0; i < D * B; i++) want_res[i] = res[i];
+    run("post_norm_add_pre_norm_q8", 1, B, 256, &p, sizeof(p));
+    for (int t = 0; t < B; t++) {
+        rms_norm(want + t * D, x + t * D, w1, D, 1e-8);
+        for (int i = t * D; i < (t + 1) * D; i++) want_res[i] += want[i];
+        rms_norm(want + t * D, want_res + t * D, w2, D, 1e-5);
+    }
+    check_floats("post_norm_add_pre_norm_q8", res, want_res, D * B, 1e-5);
+    check_floats("  copy of the residual", tap, want_res, D * B, 1e-5);
+    check_floats("  output as floats", out, want, D * B, 1e-5);
+    check_act64("  output as 8 bits", q8, want, D * B);
+
+    drm_rt_free(&rt, in); drm_rt_free(&rt, w1); drm_rt_free(&rt, w2); drm_rt_free(&rt, res);
+    drm_rt_free(&rt, out); drm_rt_free(&rt, tap); drm_rt_free(&rt, q8);
+    free(x); free(want_res); free(want);
+}
+
+/* Normalize one head of 128 values, and rotate its pairs by the position */
+static void norm_rope(double *out, const float *in, const float *w, int rope, uint32_t pos) {
+    double x[128];
+    for (int i = 0; i < 128; i++) x[i] = in[i];
+    rms_norm(out, x, w, 128, 1e-5);
+    for (int i = 0; i < 128 && rope; i += 2) {
+        double a = pos * pow(500000.0, -i / 128.0), c = cos(a), s = sin(a), u = out[i], v = out[i + 1];
+        out[i] = u * c - v * s;
+        out[i + 1] = u * s + v * c;
+    }
+}
+
+static double half_to_double(uint16_t h) { /* normal numbers only */
+    return ldexp(1024 + (h & 1023), ((h >> 10) & 31) - 25);
+}
+
+/* Checks 128 stored values: 8 bits each, one 16-bit scale per 32. Rounding the scale to 16 bits
+ * adds up to 0.06 steps. */
+static double kv_error(const uint8_t *layer, size_t data, size_t scales, size_t row, const double *want) {
+    double mx = 0;
+    for (int g = 0; g < 4; g++) {
+        uint16_t h = ((const uint16_t *)(layer + scales))[row * 4 + g];
+        double e = q8_error((const int8_t *)layer + data + row * 128 + g * 32, half_to_double(h), want + g * 32, 32);
+        if (!(e <= mx)) mx = e;
+    }
+    return mx;
+}
+
+/* Writes three tokens in the second layer, across the end of the ring (swa) or of a page */
+static void test_keys_values(int swa) {
+    enum { PAGE_LAYER = 1114112, RING_LAYER = 2228224 }; /* bytes per layer, as in kernels/common.cl */
+    float *Q = gpu_random(B * 32 * 128, 0, 2), *K = gpu_random(B * 2 * 128, 0, 2), *V = gpu_random(B * 2 * 128, 0, 2);
+    float *wq = gpu_random(128, 1, 0.5f), *wk = gpu_random(128, 1, 0.5f);
+    uint8_t *ring = gpu_alloc(2 * RING_LAYER), *page[2] = { gpu_alloc(2 * PAGE_LAYER), gpu_alloc(2 * PAGE_LAYER) };
+    uint64_t *pages = gpu_alloc(2 * sizeof(uint64_t));
+    double *want = malloc(B * 32 * 128 * 8), k[128], v[128], err = 0;
+    uint32_t pos0 = swa ? 4095 : 2047;
+    pages[0] = (uint64_t)(uintptr_t)page[0]; pages[1] = (uint64_t)(uintptr_t)page[1];
+    for (int h = 0; h < B * 32; h++) norm_rope(want + h * 128, Q + h * 128, wq, swa, pos0 + (uint32_t)h / 32);
+
+    struct { void *Q, *K, *V, *wq, *wk, *pages, *ring; uint32_t layer, swa, pos0, B; float eps, base; }
+        a = { Q, K, V, wq, wk, pages, ring, 1, (uint32_t)swa, pos0, B, 1e-5f, 500000.0f };
+    run("qk_norm_rope_kv_q8", 34, B, 64, &a, sizeof(a));
+
+    for (uint32_t i = 0; i < B * 2; i++) {
+        uint32_t pos = pos0 + i / 2;
+        size_t row = (pos & (swa ? 4095 : 2047)) * 2 + i % 2;
+        const uint8_t *layer = swa ? ring + RING_LAYER : page[pos >> 11] + PAGE_LAYER;
+        norm_rope(k, K + i * 128, wk, swa, pos);
+        for (int j = 0; j < 128; j++) v[j] = V[i * 128 + j];
+        double e1 = swa ? kv_error(layer, 0, 2097152, row, k) : kv_error(layer, 0, 1048576, row, k);
+        double e2 = swa ? kv_error(layer, 1048576, 2162688, row, v) : kv_error(layer, 524288, 1081344, row, v);
+        if (!(e1 <= err)) err = e1;
+        if (!(e2 <= err)) err = e2;
+    }
+    /* the kernel works out the angle of the rotation with 32-bit floats: near 4096 they are 5e-4 apart */
+    check_floats(swa ? "qk_norm_rope_kv_q8, ring" : "qk_norm_rope_kv_q8, pages", Q, want, B * 32 * 128, swa ? 2e-3 : 1e-5);
+    report("  stored keys and values", err, 0.58, "error in 8-bit steps");
+
+    drm_rt_free(&rt, Q); drm_rt_free(&rt, K); drm_rt_free(&rt, V); drm_rt_free(&rt, wq); drm_rt_free(&rt, wk);
+    drm_rt_free(&rt, ring); drm_rt_free(&rt, page[0]); drm_rt_free(&rt, page[1]); drm_rt_free(&rt, pages);
+    free(want);
+}
+
+int main(int argc, char **argv) {
+    const char *hsaco = argc > 1 ? argv[1] : "build/muse_kernels.hsaco";
+    if (drm_rt_init(&rt) != 0 || drm_rt_load_hsaco(&rt, hsaco) <= 0) {
+        fprintf(stderr, "no graphics device or kernels\n");
+        return 1;
+    }
+    test_quant();
+    test_norms();
+    test_keys_values(1);
+    test_keys_values(0);
+    drm_rt_shutdown(&rt);
+    if (bad) printf("%d WRONG\n", bad);
+    else     printf("all correct\n");
+    return bad != 0;
+}

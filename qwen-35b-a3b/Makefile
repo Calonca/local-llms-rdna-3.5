@@ -24,7 +24,7 @@ build:
 
 kernels: build/qwen4_kernels.hsaco
 
-build/qwen4_kernels.hsaco: $(KERNEL_SRCS) $(COMMON)/iq_tables.h | build
+build/qwen4_kernels.hsaco: $(KERNEL_SRCS) $(COMMON)/kernel_common.cl $(COMMON)/iq_tables.h | build
 	$(CLANG_GPU) -x cl --target=amdgcn-amd-amdhsa -mcpu=$(GPU_ARCH) -nogpulib -O3 -Isrc -I$(COMMON) -Ikernels -c kernels/qwen4_kernels.cl -o build/qwen4_kernels.o
 	$(LLD_GPU) -shared build/qwen4_kernels.o -o build/qwen4_kernels.hsaco
 
