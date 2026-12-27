@@ -558,7 +558,7 @@ static void test_output_layer(uint32_t N, uint32_t K) {
 
     /* a file with only this matrix, and what muse_gguf_open would say about it */
     char path[] = "build/test_XXXXXX", copy[64];
-    muse_gguf_tensor t = { .name = "output.weight", .type = MUSE_T_IQ3_S, .ndims = 2, .dims = { K, N }, .nbytes = N * row };
+    muse_gguf_tensor t = { .name = "output.weight", .type = MUSE_T_IQ3_S, .ndims = 4, .dims = { K, N, 1, 1 }, .nbytes = N * row };
     muse_gguf file = { .fd = mkstemp(path), .n_vocab = N, .n_embd = K, .n_tensors = 1, .tensors = &t };
     snprintf(copy, sizeof(copy), "%s.q1f", path);
     uint64_t bytes = 0;
@@ -573,6 +573,8 @@ static void test_output_layer(uint32_t N, uint32_t K) {
     }
     file.n_vocab = t.dims[1] = N - 1; /* the copy belongs to another matrix now */
     int ok = in && bytes && !muse_q1f_valid(&file, copy, NULL);
+    file.n_vocab = N, t.dims[1] = N / 2, t.dims[2] = 2; /* not a matrix: the file must be refused */
+    ok = ok && muse_build_q1f_file(&file, copy) != 0;
     if (file.fd >= 0) { close(file.fd); unlink(path); unlink(copy); }
     report("file with 1 bit per weight", !ok, 0, "failed");
     if (!ok) { drm_rt_free(&rt, W); if (W1) drm_rt_free(&rt, W1); return; }
