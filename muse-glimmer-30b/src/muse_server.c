@@ -499,8 +499,12 @@ static void chat(server *s, const client *c, const jval *req) {
         int len = snprintf(chunk, sizeof(chunk), "data: {\"error\":{\"message\":\"%s\",\"type\":\"server_error\"}}\n\n", problem);
         send_chunk(&r, chunk, (size_t)len);
     }
-    fprintf(stderr, "[muse_server] prompt %u tokens, %d of them known, read in %.1f s; %u written in %.1f s; %s\n", n_prompt,
-            same > 0 ? same : 0, read - start, n_new, seconds() - read, r.gone ? "the client is gone" : why ? why : problem);
+    const double reading = read - start, writing = seconds() - read;
+    const uint32_t known = same > 0 ? (uint32_t)same : 0;
+    char speed[64] = "";
+    if (n_new > 0) snprintf(speed, sizeof(speed), " (%.1f and %.1f tokens per second)", (n_prompt - known) / fmax(reading, 1e-3), n_new / fmax(writing, 1e-3));
+    fprintf(stderr, "[muse_server] prompt %u tokens, %u of them known, read in %.1f s; %u written in %.1f s%s; %s\n", n_prompt,
+            known, reading, n_new, writing, speed, r.gone ? "the client is gone" : why ? why : problem);
     sb_free(&r.reasoning);
     sb_free(&r.answer);
     sb_free(&r.calls);

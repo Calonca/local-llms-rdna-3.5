@@ -2,11 +2,15 @@
 
 An engine for Muse Glimmer 1.5 30B on AMD RDNA 3.5 graphics, next to the Qwen one. `build/muse_run` answers one prompt, and `build/muse_server` is a server for chat programs. Faster writing with a draft model is not here yet.
 
-The model file is `Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf` (10.7 GB) from [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF). On a Radeon 890M, it writes a token in about 115 to 125 ms after a prompt of 1000 tokens, and in 130 to 150 ms after one of 20000. That is 7 to 9 tokens per second. It reads prompts at about 120 to 155 tokens per second.
+The model file is `Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf` (10.7 GB) from [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF). On a Radeon 890M, it writes 8.2 to 8.6 tokens per second after a prompt of 1000 tokens, and 6.7 to 7.8 after one of 20000. It reads prompts at about 120 to 165 tokens per second. In some runs, both files wrote only about half as fast; the cause is not known yet.
 
-A smaller file also works: `Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf` (8.9 GB) from [`oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF`](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF), under the Apache License 2.0. Its page compares the answers of both files. The examples here use the larger file.
+A smaller file also works: `Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf` (8.9 GB) from [`oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF`](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF), under the Apache License 2.0. Its page compares the answers of both files. It writes 9.8 to 10 tokens per second after a prompt of 1000 tokens, and reads as fast as the larger file. The examples here use the larger file.
 
-To start, the larger file needs about 12.3 GB of free memory: 11.2 GB for the model and a context of 32768 tokens, and 1.1 GB that stays free for other programs. This counts the free part of the memory reserved for the graphics card, without 512 MB for the desktop, and the available system memory together. If there is less, it says so and does not start.
+The smaller file was tested less: with two short texts, English and Japanese, against a second calculation on the CPU, one question in Japanese and a few tool calls. Its speed at 20000 tokens was not measured.
+
+With both files, a text that is read in one piece can give clearly different values at single places than the same text read token by token. The engine rounds to 8 bits in both cases, but not in the same way.
+
+To start, the larger file needs about 12.3 GB of free memory: 11.2 GB for the model and a context of 32768 tokens, and 1.1 GB that stays free for other programs. The smaller file needs 1.7 GB less. This counts the free part of the memory reserved for the graphics card, without 512 MB for the desktop, and the available system memory together. If there is less, it says so and does not start.
 
 `make` also compiles the kernels, so it needs `clang`, `ld.lld` and `llvm-readelf`.
 

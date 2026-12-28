@@ -2,6 +2,7 @@
 #include "muse_chat.h"
 #include "muse_engine.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,7 +116,12 @@ int main(int argc, char **argv) {
     printf("\n");
     fflush(stdout);
     if (ok && more) fprintf(stderr, "[stopped at the limit]\n");
-    if (ok) fprintf(stderr, "[%u tokens read in %.1f s, %u written in %.1f s]\n", n_prompt, read - start, text.n - n_prompt, seconds() - read);
+    if (ok) {
+        const uint32_t n_new = text.n - n_prompt;
+        const double reading = read - start, writing = seconds() - read;
+        fprintf(stderr, "[%u tokens read in %.1f s, %u written in %.1f s: %.1f and %.1f tokens per second]\n", n_prompt, reading, n_new, writing,
+                n_prompt / fmax(reading, 1e-3), n_new / fmax(writing, 1e-3));
+    }
     muse_engine_free(e);
     muse_tok_free(tok);
     muse_tokens_free(&text);
