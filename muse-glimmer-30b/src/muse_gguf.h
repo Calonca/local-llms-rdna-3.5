@@ -68,6 +68,17 @@ typedef struct {
     muse_gguf_tensor *tensors;
 } muse_gguf;
 
+/* What the header of a drafter says (see muse_drafter.c). 0: not in the file. */
+typedef struct {
+    uint32_t n_layer, n_embd, n_ff, n_head, n_head_kv, head_dim, window, causal;
+    uint32_t block;       /* tokens at once */
+    uint32_t conv_tokens, conv_group;
+    uint32_t rank, top_k; /* of the selector */
+    uint32_t n_taps, taps[8];
+    float    rms_eps, rope_freq_base, logit_scale, final_logit_softcap;
+    int32_t  mask_id;
+} muse_drafter_info;
+
 size_t muse_ggml_block_elems(uint32_t type);
 size_t muse_ggml_block_bytes(uint32_t type);
 size_t muse_ggml_row_bytes(uint32_t type, uint64_t k);
@@ -75,6 +86,8 @@ const char *muse_ggml_type_name(uint32_t type);
 
 /* Read the header. Returns -1, with a message, for other models and damaged files. */
 int  muse_gguf_open(muse_gguf *g, const char *path);
+/* The same for a drafter. g then has only the tensors and the vocabulary size of the file. */
+int  muse_gguf_open_drafter(muse_gguf *g, muse_drafter_info *d, const char *path);
 void muse_gguf_close(muse_gguf *g);
 const muse_gguf_tensor *muse_gguf_find(const muse_gguf *g, const char *name);
 

@@ -2,7 +2,8 @@
  *
  * A token is one byte, or one of the control tokens below. The "model" writes what stands between the last
  * SAY( and )SAY of the prompt. In it, [self], [user], [end] and [say] stand for the parts of an answer,
- * [to NAME] for the start of a call, and [wait] for a token that takes 50 ms. */
+ * [to NAME] for the start of a call, and [wait] for a token that takes 50 ms. With a drafter, it says that
+ * two guesses are made per token, and one of them is right. */
 #include "muse_engine.h"
 #include "muse_tok.h"
 
@@ -20,6 +21,7 @@ struct muse_engine {
     uint32_t n, ctx;
     char     say[1 << 16];
     size_t   at;
+    uint64_t guesses, per_token;
     bool   (*go_on)(void *arg, uint32_t done, uint32_t n);
     void    *arg;
 };
@@ -55,6 +57,7 @@ int32_t muse_tok_message_id(const muse_tokenizer *t) { (void)t; return FIRST + 5
 muse_engine *muse_engine_load(const muse_load_opts *o) {
     muse_engine *e = calloc(1, sizeof(*e));
     e->ctx = o->max_ctx;
+    e->per_token = o->drafter_path ? 2 : 0;
     e->text = malloc(o->max_ctx * sizeof(int32_t));
     return e;
 }
@@ -107,6 +110,7 @@ int muse_engine_read(muse_engine *e, const int32_t *tokens, uint32_t n) {
 
 int32_t muse_engine_next(muse_engine *e, const muse_sampling *s, uint64_t *random) {
     if (e->n == 0) abort();
+    e->guesses += e->per_token;
     if (!strncmp(e->say + e->at, "[sampling]", 10)) { /* writes what it was given */
         snprintf(e->say, sizeof(e->say), "%g %d %g %g %g %lld<|eot|>", s->temperature, s->top_k, s->min_p, s->top_p, s->repeat_penalty, (long long)*random);
         e->at = 0;
@@ -119,3 +123,5 @@ int32_t muse_engine_next(muse_engine *e, const muse_sampling *s, uint64_t *rando
     e->at += id >= FIRST ? strlen(control[id - FIRST]) : 1;
     return id;
 }
+
+void muse_engine_drafted(const muse_engine *e, uint64_t *drafted, uint64_t *accepted) { *drafted = e->guesses; *accepted = e->guesses / 2; }

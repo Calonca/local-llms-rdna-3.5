@@ -1,6 +1,7 @@
 /* Tests the engine with a small made-up model, which it writes to build/ first.
  *   test_engine [--hsaco kernels.hsaco]
- *   test_engine --short      only loading and a prompt of 300 tokens, for make test-cpu */
+ *   test_engine --short      only loading and a prompt of 300 tokens, for make test-cpu
+ *   test_engine --drafter    only the tests with a drafter */
 #include "muse_engine_int.h"
 #include "test_common.h"
 
@@ -27,7 +28,7 @@ static made_tensor *made_find(made_model *m, const char *name) {
 static void made_fill(made_tensor *t) {
     size_t bytes = (size_t)t->N * muse_ggml_row_bytes(t->type, t->K);
     t->data = realloc(t->data, bytes);
-    if (t->type == MUSE_T_F32) for (uint32_t i = 0; i < t->K; i++) ((float *)t->data)[i] = 1 + 0.5f * rnd();
+    if (t->type == MUSE_T_F32) for (size_t i = 0; i < (size_t)t->N * t->K; i++) ((float *)t->data)[i] = 1 + 0.5f * rnd();
     else random_matrix(t->type, t->data, bytes);
 }
 
@@ -311,6 +312,8 @@ static void cpu_attention(const cpu_model *c, int l, uint32_t pos, const float *
     }
 }
 
+static float cpu_res[LAYERS][WIDTH]; /* the outputs of the layers for the last cpu_token */
+
 /* One token through all layers. out: the normalized output of the last one.
  * The engine reads it together with others: `tokens` at once, up to position end - 1. */
 static void cpu_token(cpu_model *c, int32_t token, uint32_t pos, float *out, uint32_t tokens, uint32_t end) {
@@ -356,6 +359,7 @@ static void cpu_token(cpu_model *c, int32_t token, uint32_t pos, float *out, uin
         cpu_mul(c, l, "ffn_down", fg, cur);
         cpu_norm(cur, cur, cpu_get(c, l, "post_ffw_norm")->w, WIDTH, 1e-8f);
         for (int i = 0; i < WIDTH; i++) res[i] += cur[i];
+        memcpy(cpu_res[l], res, sizeof(res));
     }
     cpu_norm(out, res, cpu_get(c, -1, "output_norm")->w, WIDTH, 1e-5f);
 }
@@ -561,6 +565,8 @@ static void test_output(made_model *m, const char *name, int texts) {
         for (uint32_t r = 0; r < N; r++) if (all[r] > all[best]) best = r;
         uint32_t better = 0;
         for (uint32_t r = 0; r < N; r++) better += rough[r] > rough[best];
+        /* From token 4096 on, only the one with the highest rough value of every 32 gets on the list */
+        if (best >= 4096) for (uint32_t r = best / 256 * 256 + best % 8; r < N && r / 256 == best / 256; r += 8) if (rough[r] > rough[best]) better = N;
         if (better < 1500) { counted++; wrong_first += (uint32_t)c[0].id != best; }
         wrong_list += n < 192;
         int control = 0;
@@ -626,15 +632,20 @@ static void change_format(made_model *m, const char *name, uint32_t type) {
     made_fill(t);
 }
 
+#include "test_drafter.h"
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--hsaco")) hsaco = argv[2];
+    const bool only_drafter = argc == 2 && !strcmp(argv[1], "--drafter");
     bool all = !(argc == 2 && !strcmp(argv[1], "--short"));
     made_model *m = make_model();
+    if (only_drafter) { test_drafter(m, true); goto end; }
     test_load(m);
     test_refused(m);
     test_pieces(m, "many tokens at once", all ? 4300 : 300);
     test_output(m, "next token", all ? 20 : 2);
     test_sampling();
+    test_drafter(m, all);
     if (!all) goto end;
     test_reuse(m);
     test_one_token(m);

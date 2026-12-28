@@ -18,7 +18,7 @@ static void prepare(muse_engine *e, const muse_act *X, uint32_t K, uint32_t n) {
     run(e, e->k_widen, (n + 31) / 32, K / 256, 1, 32, &a, sizeof(a), true);
 }
 
-/* Y = W * X for n tokens */
+/* Y = W * X for n tokens. For more than WIDE tokens, X is only the same as in prepare(). */
 static void mat(muse_engine *e, const muse_mat *m, const muse_act *X, float *Y, uint32_t n, bool wait) {
     const muse_many *many = &e->k_many[m->type][n <= 6 ? 0 : n <= 8 ? 1 : n <= 16 ? 2 : n <= WIDE ? 3 : 4];
     if (n > WIDE) {
@@ -36,6 +36,8 @@ static void mat(muse_engine *e, const muse_mat *m, const muse_act *X, float *Y, 
     }
 }
 
+void muse_multiply(muse_engine *e, const muse_mat *m, const muse_act *X, float *Y, uint32_t n, bool wait) { mat(e, m, X, Y, n, wait); }
+
 /* Normalizes and turns the queries, and stores the keys and values */
 static void store_kv(muse_engine *e, const muse_layer *L, uint32_t n, uint32_t pos) {
     struct { void *Q, *K, *V, *q_norm, *k_norm, *pages, *ring; uint32_t slot, window, pos, n; float eps, base; }
@@ -44,7 +46,9 @@ static void store_kv(muse_engine *e, const muse_layer *L, uint32_t n, uint32_t p
     run(e, e->k_store_kv, 34, n, 1, 64, &a, sizeof(a), true);
 }
 
-static void attention(muse_engine *e, const muse_layer *L, uint32_t n, uint32_t pos) {
+/* one_by_one: calculate as for single tokens. ATTN_FEW reads the keys only once for several tokens, but
+ * rounds the queries to 8 bits. */
+static void attention(muse_engine *e, const muse_layer *L, uint32_t n, uint32_t pos, bool one_by_one) {
     const int *k = L->window ? e->k_window : e->k_global;
     void *kv = L->window ? (void *)e->ring : (void *)e->pages;
     uint32_t keys = pos + n;
@@ -59,7 +63,7 @@ static void attention(muse_engine *e, const muse_layer *L, uint32_t n, uint32_t 
     if (parts < 4) parts = 4;
     if (parts > MUSE_MAX_PARTS) parts = MUSE_MAX_PARTS;
     struct { void *Q, *kv, *o, *ml; uint32_t slot, pos, n, parts; } a = { e->Q, kv, e->part_o, e->part_ml, L->slot, pos, n, parts };
-    if (n > 1) run(e, k[ATTN_FEW], 4, (n + 7) / 8, parts, 256, &a, sizeof(a), true);
+    if (n > 1 && !one_by_one) run(e, k[ATTN_FEW], 4, (n + 7) / 8, parts, 256, &a, sizeof(a), true);
     else run(e, k[ATTN_PARTS], 8, n, parts, 128, &a, sizeof(a), true);
     struct { void *o, *ml, *gate, *out; uint32_t n, parts; } j = { e->part_o, e->part_ml, e->gate, e->attn, n, parts };
     run(e, e->k_join_parts, 32, n, 1, 32, &j, sizeof(j), true);
@@ -98,8 +102,8 @@ static void add_and_norm(muse_engine *e, uint32_t first, uint32_t n, const float
     run(e, e->k_add_norm, 1, n, 1, 256, &a, sizeof(a), true);
 }
 
-int muse_forward(muse_engine *e, const int32_t *tokens, uint32_t n, uint32_t pos, bool want_out) {
-    if (n == 0 || n > e->max_batch || muse_reserve(e, pos + n) != 0) return -1;
+int muse_forward(muse_engine *e, const int32_t *tokens, uint32_t n, uint32_t pos, uint32_t n_out) {
+    if (n == 0 || n > e->max_batch || n_out > n || n_out > e->max_outputs || muse_reserve(e, pos + n) != 0) return -1;
     for (uint32_t t = 0; t < n; t++) {
         if (tokens[t] < 0 || (uint32_t)tokens[t] >= e->gguf.n_vocab) { fprintf(stderr, "[muse] no token %d\n", tokens[t]); return -1; }
         const uint8_t *row = e->map + e->gguf.data_offset + e->t_embd->offset + (size_t)tokens[t] * muse_ggml_row_bytes(e->t_embd->type, e->D);
@@ -117,18 +121,24 @@ int muse_forward(muse_engine *e, const int32_t *tokens, uint32_t n, uint32_t pos
         mat(e, &L->v, e->x, e->V, n, false);
         mat(e, &L->gate, e->x, e->gate, n, false);
         store_kv(e, L, n, pos);
-        attention(e, L, n, pos);
+        attention(e, L, n, pos, n_out > 1);
         prepare(e, e->attn, e->q_dim, n);
         mat(e, &L->attn_out, e->attn, e->cur, n, true);
         add_and_norm(e, 0, n, L->post_attn_norm, L->ffn_norm, e->x, NULL);
         feed_forward(e, L, n);
         mat(e, &L->ffn_down, e->mid, e->cur, n, true);
         if (il + 1 < e->gguf.n_layer) add_and_norm(e, 0, n, L->post_ffn_norm, e->layers[il + 1].attn_norm, e->x, NULL);
-        else if (want_out) add_and_norm(e, n - 1, 1, L->post_ffn_norm, e->output_norm, e->x, e->out);
+        else if (n_out) add_and_norm(e, n - n_out, n_out, L->post_ffn_norm, e->output_norm, e->x, e->out);
+        if (e->drafter) muse_drafter_tap(e, il, n);
         /* Linux stops work on the graphics card that takes longer than 2 seconds */
         if ((n > 16 || e->max_batch < MUSE_MAX_BATCH) && il % 8 == 7) drm_rt_sync(&e->rt);
     }
+    if (e->drafter) muse_drafter_store(e, n, pos);
     drm_rt_sync(&e->rt);
+    e->out_pos = pos + n - n_out;
+    e->n_out = n_out;
+    e->n_ahead = 0;
+    e->found = false;
     return 0;
 }
 
@@ -142,6 +152,9 @@ int muse_engine_read(muse_engine *e, const int32_t *tokens, uint32_t n) {
     /* At least the last token is read again, for the output */
     uint32_t same = 0;
     while (same < e->pos && same + 1 < n && e->tokens[same] == tokens[same]) same++;
+    if (e->drafter && e->picked && same == e->pos && n == same + 1) return muse_read_ahead(e, tokens[same]) == 0 ? (int)same : -1;
+    e->picked = false;
+    e->draft_random = 0;
     /* The next token sees 2047 before it. A longer text may have overwritten them in the ring. */
     if (e->oldest > 0 && same < e->oldest + MUSE_WINDOW - 1) same = 0;
     e->pos = same;

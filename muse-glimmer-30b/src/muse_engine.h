@@ -12,6 +12,8 @@ typedef struct {
                              * It is written if it is missing or belongs to another model. */
     const char *hsaco_path; /* the compiled kernels */
     uint32_t    max_ctx;    /* most tokens in one conversation. 0: 131072 */
+    const char *drafter_path; /* a small model that guesses the next tokens, for faster writing. NULL: none */
+    uint32_t    n_draft;      /* how many it guesses at once, up to 15. 0: 7 */
 } muse_load_opts;
 
 /* Loads the model into graphics memory. Returns NULL, with a message, if that is not possible. */
@@ -38,7 +40,11 @@ typedef struct {
 
 /* Picks the token that comes after the text of the last muse_engine_read. random: any number to start
  * with, changed by each call. Only the tokens with the highest rough values take part, about 2048.
+ * With a drafter, the tokens have the same chances, but the same number to start with gives another text.
  * Returns -1, with a message, if no text was read. */
 int32_t muse_engine_next(muse_engine *e, const muse_sampling *s, uint64_t *random);
+
+/* How many tokens the drafter guessed since the engine was loaded, and how many of them were right */
+void muse_engine_drafted(const muse_engine *e, uint64_t *drafted, uint64_t *accepted);
 
 #endif /* MUSE_ENGINE_H */

@@ -1,7 +1,8 @@
 /* Runs the kernels on the graphics card and compares the results with the same calculation on the
  * CPU. The inputs and the matrices are made up, so it needs no model file. With --model, the
  * matrices come from that file instead: at most 1000 rows of one matrix per format.
- *   test_kernels [--hsaco kernels.hsaco] [--model file.gguf] */
+ *   test_kernels [--hsaco kernels.hsaco] [--model file.gguf] [--drafter]
+ * --drafter: only the kernels of the drafter */
 #include "hsa_rt.h"
 #include "muse_gguf.h"
 #include "test_common.h"
@@ -736,8 +737,11 @@ static void test_matrix(int f, muse_gguf *model) {
     free(tmp); free(want); free(mid);
 }
 
+#include "test_drafter_kernels.h"
+
 int main(int argc, char **argv) {
     const char *hsaco = "build/muse_kernels.hsaco", *path = NULL;
+    const bool only_drafter = argc > 1 && !strcmp(argv[argc - 1], "--drafter");
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--hsaco")) hsaco = argv[i + 1];
         else if (!strcmp(argv[i], "--model")) path = argv[i + 1];
@@ -748,6 +752,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "no graphics device or kernels\n");
         return 1;
     }
+    test_drafter_parts();
+    test_drafter_attention();
+    if (only_drafter) goto end;
     test_quant();
     test_norms();
     test_keys_values(1);
@@ -761,6 +768,7 @@ int main(int argc, char **argv) {
     test_output_layer(MUSE_T_IQ3_S, "lm_head_stage2_iq3s", 5000, 6656);
     test_output_layer(MUSE_T_IQ3_XXS, "lm_head_stage2_iq3xxs", 202048, 512);
     test_output_layer(MUSE_T_IQ3_XXS, "lm_head_stage2_iq3xxs", 5000, 6656);
+end:
     if (path) muse_gguf_close(&model);
     drm_rt_shutdown(&rt);
     if (bad) printf("%d WRONG\n", bad);

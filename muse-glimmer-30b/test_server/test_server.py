@@ -1,5 +1,5 @@
 """Tests the server with a stand-in for the engine (engine.c). Needs only Python. Usage: test_server.py <program>"""
-import json, socket, subprocess, sys, time
+import json, re, socket, subprocess, sys, time
 
 PORT = 9981
 failed = 0
@@ -261,6 +261,24 @@ def test_stop():
                   and (b" 200 " if streaming else b" 503 ") in answer.split(b"\r\n")[0] and "ERROR" not in log, answer[-300:])
 
 
+def test_drafter():
+    """The log says per request how many guesses were right, and only with a drafter"""
+    for options, wanted in (([], None), (["--drafter", "made-up", "--draft", "3"], (4, 8))):
+        server = subprocess.Popen([sys.argv[1], "--port", str(PORT + 1), *options, "made-up"], stderr=subprocess.PIPE, text=True)
+        while "http://" not in server.stderr.readline():
+            pass
+        body = json.dumps({"messages": [{"role": "user", "content": "SAY([user]abc[end])SAY"}], "max_tokens": 4}).encode()
+        for _ in range(2):  # the second request does not count the first one
+            raw(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(body) + body, PORT + 1)
+        server.terminate()
+        log = server.communicate(timeout=10)[1]
+        found = [tuple(map(int, m)) for m in re.findall(r"\((\d+) of (\d+) guesses right\)", log)]
+        check(f"the log {'with' if wanted else 'without'} a drafter", found == ([wanted] * 2 if wanted else []) and log.count("written in") == 2, log)
+    for value in ("0", "16", "x"):
+        code = subprocess.run([sys.argv[1], "--draft", value, "made-up"], stderr=subprocess.DEVNULL).returncode
+        check(f"refused: --draft {value}", code == 1, code)
+
+
 def main():
     log = open("build/test_server.log", "w+")
     server = subprocess.Popen([sys.argv[1], "--port", str(PORT), "--ctx", "131072", "made-up"], stderr=log)
@@ -280,6 +298,7 @@ def main():
         server.terminate()
         code = server.wait(10)
     test_stop()
+    test_drafter()
     log.seek(0)
     text = log.read()
     check("the server ends cleanly, without a memory error or a leak", code == 0 and "ERROR" not in text and "runtime error" not in text, text[-600:])

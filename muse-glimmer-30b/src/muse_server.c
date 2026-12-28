@@ -484,6 +484,8 @@ static void chat(server *s, const client *c, const jval *req) {
     sb_init(&r.calls, 256);
     if (r.stream) send_start(&r);
 
+    uint64_t drafted_before, drafted, accepted_before, accepted;
+    muse_engine_drafted(s->engine, &drafted_before, &accepted_before);
     const double start = seconds();
     muse_engine_while_reading(s->engine, while_reading, &r);
     int same = r.gone ? -2 : muse_engine_read(s->engine, text.id, n_prompt);
@@ -503,8 +505,13 @@ static void chat(server *s, const client *c, const jval *req) {
     const uint32_t known = same > 0 ? (uint32_t)same : 0;
     char speed[64] = "";
     if (n_new > 0) snprintf(speed, sizeof(speed), " (%.1f and %.1f tokens per second)", (n_prompt - known) / fmax(reading, 1e-3), n_new / fmax(writing, 1e-3));
-    fprintf(stderr, "[muse_server] prompt %u tokens, %u of them known, read in %.1f s; %u written in %.1f s%s; %s\n", n_prompt,
-            known, reading, n_new, writing, speed, r.gone ? "the client is gone" : why ? why : problem);
+    muse_engine_drafted(s->engine, &drafted, &accepted);
+    char guesses[80] = "";
+    if (drafted > drafted_before)
+        snprintf(guesses, sizeof(guesses), " (%llu of %llu guesses right)", (unsigned long long)(accepted - accepted_before),
+                 (unsigned long long)(drafted - drafted_before));
+    fprintf(stderr, "[muse_server] prompt %u tokens, %u of them known, read in %.1f s; %u written in %.1f s%s%s; %s\n", n_prompt,
+            known, reading, n_new, writing, speed, guesses, r.gone ? "the client is gone" : why ? why : problem);
     sb_free(&r.reasoning);
     sb_free(&r.answer);
     sb_free(&r.calls);
@@ -597,6 +604,8 @@ static void usage(const char *name) {
         "  --port N          default 9932. The server listens on 127.0.0.1 only.\n"
         "  --ctx N           most tokens in a conversation (default 32768, at most 131072)\n"
         "  --alias NAME      the name of the model for the clients (default muse-glimmer-1.5)\n"
+        "  --drafter FILE    a small model that guesses the next tokens, for faster writing\n"
+        "  --draft N         how many tokens it guesses at once, 1 to 15 (default 7)\n"
         "  --kernels FILE    default build/muse_kernels.hsaco\n"
         "For requests that do not say it:\n"
         "  --temp X          0: always the most likely token (default 1)\n"
@@ -617,8 +626,9 @@ static double option(const char *name, const char *text, double least, double mo
 }
 
 int main(int argc, char **argv) {
-    const char *file = NULL, *kernels = "build/muse_kernels.hsaco";
+    const char *file = NULL, *kernels = "build/muse_kernels.hsaco", *drafter = NULL;
     int port = 9932;
+    uint32_t draft = 7;
     server s = { .name = "muse-glimmer-1.5", .ctx = 32768,
                  .sampling = { .temperature = 1, .top_k = 64, .top_p = 0.95f, .repeat_last = 256 } }; /* from the model file */
     for (int i = 1; i < argc; i++) {
@@ -630,6 +640,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "--ctx")) s.ctx = (uint32_t)option(o, v, 256, 131072);
         else if (!strcmp(o, "--alias")) s.name = v;
         else if (!strcmp(o, "--kernels")) kernels = v;
+        else if (!strcmp(o, "--drafter")) drafter = v;
+        else if (!strcmp(o, "--draft")) draft = (uint32_t)option(o, v, 1, 15);
         else if (!strcmp(o, "--temp")) s.sampling.temperature = (float)option(o, v, 0, 100);
         else if (!strcmp(o, "--top-k")) s.sampling.top_k = (int)option(o, v, 0, 1e9);
         else if (!strcmp(o, "--top-p")) s.sampling.top_p = (float)option(o, v, 0, 1);
@@ -647,7 +659,8 @@ int main(int argc, char **argv) {
     int listener = listen_on(port); /* before loading, which takes a while */
     if (listener < 0) return 1;
     s.tok = muse_tok_load_gguf(file);
-    s.engine = s.tok ? muse_engine_load(&(muse_load_opts){ .gguf_path = file, .hsaco_path = kernels, .max_ctx = s.ctx }) : NULL;
+    s.engine = s.tok ? muse_engine_load(&(muse_load_opts){ .gguf_path = file, .hsaco_path = kernels, .max_ctx = s.ctx,
+                                                           .drafter_path = drafter, .n_draft = draft }) : NULL;
     const bool ok = s.engine != NULL;
     if (ok) {
         fprintf(stderr, "[muse_server] http://127.0.0.1:%d/v1, model %s, context %u tokens\n", port, s.name, s.ctx);
