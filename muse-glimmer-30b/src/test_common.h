@@ -34,7 +34,7 @@ static void random_matrix(uint32_t type, uint8_t *w, size_t bytes) {
             continue;
         }
         uint16_t *h = (uint16_t *)(type == MUSE_T_Q3_K ? b + 108 : type == MUSE_T_Q2_K ? b + 80 : b);
-        for (int i = 0; i < (type == MUSE_T_Q4_K || type == MUSE_T_Q2_K ? 2 : 1); i++) h[i] = (uint16_t)((h[i] & 0x87FF) + 0x2000);
+        for (int i = 0; i < (type == MUSE_T_Q4_K || type == MUSE_T_Q5_K || type == MUSE_T_Q2_K ? 2 : 1); i++) h[i] = (uint16_t)((h[i] & 0x87FF) + 0x2000);
     }
 }
 

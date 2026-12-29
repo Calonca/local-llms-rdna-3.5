@@ -15,3 +15,4 @@
 #include "attention_wmma.cl"
 #include "check.cl"
 #include "lm_head.cl"
+#include "drafter.cl"

@@ -14,9 +14,9 @@
 static const struct { uint32_t type; const char *name; bool ffn, many; } formats[] = {
     { MUSE_T_IQ2_XXS, "iq2xxs", true, true }, { MUSE_T_IQ2_S, "iq2s", true, true }, { MUSE_T_IQ3_XXS, "iq3xxs", true, true },
     { MUSE_T_IQ3_S, "iq3s", true, true }, { MUSE_T_Q4_K, "q4k", true, true }, { MUSE_T_Q3_K, "q3k", true, false },
-    { MUSE_T_IQ2_XS, "iq2xs", false, false }, { MUSE_T_Q2_K, "q2k", false, false }, { MUSE_T_Q2_0, "q20", false, false },
-    { MUSE_T_IQ1_S, "iq1s", false, false }, { MUSE_T_IQ1_M, "iq1m", false, false }, { MUSE_T_IQ4_XS, "iq4xs", false, false },
-    { MUSE_T_Q8_0, "q80", false, false } };
+    { MUSE_T_IQ2_XS, "iq2xs", false, true }, { MUSE_T_Q2_K, "q2k", false, false }, { MUSE_T_Q2_0, "q20", false, false },
+    { MUSE_T_IQ1_S, "iq1s", false, true }, { MUSE_T_IQ1_M, "iq1m", false, false }, { MUSE_T_IQ4_XS, "iq4xs", false, true },
+    { MUSE_T_Q5_K, "q5k", false, true }, { MUSE_T_Q8_0, "q80", false, false } };
 
 static int find_kernel(muse_engine *e, const char *start, const char *format, bool *ok) {
     char name[64];
@@ -31,20 +31,23 @@ static int find_kernel(muse_engine *e, const char *start, const char *format, bo
 
 static bool find_kernels(muse_engine *e) {
     bool ok = true;
-    for (int t = 0; t < MUSE_N_TYPES; t++) e->k_one[t] = e->k_ffn_one[t] = e->k_ffn_wide[t] = -1;
+    for (int t = 0; t < MUSE_N_TYPES; t++) e->k_one[t] = e->k_ffn_one[t] = e->k_ffn_wide[t] = e->k_exact[t] = -1;
     for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
         uint32_t t = formats[i].type;
         e->k_one[t] = find_kernel(e, "dense_gemv_", formats[i].name, &ok);
         if (formats[i].ffn) e->k_ffn_one[t] = find_kernel(e, "ffn_gu_silu_q8_", formats[i].name, &ok);
         if (!formats[i].many) continue;
-        static const struct { const char *name; uint32_t rows; } few[2][3] = {
+        static const struct { const char *name; uint32_t rows; } few[3][3] = {
             { { "dense_check_b8_", 128 }, { "dense_check_b8_", 128 }, { "dense_check_b16_", 64 } },
-            { { "dense_gemv_b8_", 8 }, { "dense_wmma_v8_", 32 }, { "dense_wmma_v16_", 32 } } };
-        int q4k = t == MUSE_T_Q4_K; /* it has its own kernels for up to 16 tokens */
-        for (int j = 0; j < 3; j++) e->k_many[t][j] = (muse_many){ find_kernel(e, few[q4k][j].name, formats[i].name, &ok), few[q4k][j].rows };
+            { { "dense_gemv_b8_", 8 }, { "dense_wmma_v8_", 32 }, { "dense_wmma_v16_", 32 } },
+            { { "dense_wmma128_", 64 }, { "dense_wmma128_", 64 }, { "dense_wmma128_", 64 } } };
+        /* Q4_K has its own kernels for up to 16 tokens. Q5_K has none: the model file that has it
+         * uses it only for small matrices, and the kernel for 17 to 96 tokens does these too. */
+        int own = t == MUSE_T_Q4_K ? 1 : t == MUSE_T_Q5_K ? 2 : 0;
+        for (int j = 0; j < 3; j++) e->k_many[t][j] = (muse_many){ find_kernel(e, few[own][j].name, formats[i].name, &ok), few[own][j].rows };
         e->k_many[t][3] = (muse_many){ find_kernel(e, "dense_wmma128_", formats[i].name, &ok), 64 };
         e->k_many[t][4] = (muse_many){ find_kernel(e, "dense_wmma256_s256_", formats[i].name, &ok), 32 };
-        if (!q4k) e->k_ffn_wide[t] = find_kernel(e, "dense_wmma256_s256_ffn_gu_", formats[i].name, &ok);
+        if (formats[i].ffn && !own) e->k_ffn_wide[t] = find_kernel(e, "dense_wmma256_s256_ffn_gu_", formats[i].name, &ok);
     }
     static const char *attention[ATTN_KINDS] = { "gated_q8", "splitk", "splitk_b8", "prefill_wmma_q8" };
     for (int i = 0; i < ATTN_KINDS; i++) {
@@ -60,7 +63,8 @@ static bool find_kernels(muse_engine *e) {
     e->k_silu_mul   = find_kernel(e, "silu_mul_quant_q8", "", &ok);
     e->k_rough      = find_kernel(e, "lm_head_q1f_top", "", &ok);
     e->k_select     = find_kernel(e, "lm_select_top_pairs", "", &ok);
-    e->k_exact      = find_kernel(e, "lm_head_stage2_iq3s", "", &ok);
+    e->k_exact[MUSE_T_IQ3_S]   = find_kernel(e, "lm_head_stage2_", "iq3s", &ok);
+    e->k_exact[MUSE_T_IQ3_XXS] = find_kernel(e, "lm_head_stage2_", "iq3xxs", &ok);
     return ok;
 }
 
@@ -189,10 +193,11 @@ static bool alloc_work(muse_engine *e) {
     if (D > wide) wide = D;
     e->max_pages = (e->max_ctx + MUSE_PAGE - 1) / MUSE_PAGE;
     e->n_rough = n_rough(e);
-    bool ok = work(e, &e->rough, e->n_rough * F, false) && work(e, &e->rough_id, e->n_rough * 4, false) &&
-              work(e, &e->best, MUSE_MAX_CANDIDATES * 4, true) && work(e, &e->n_best, 4, true) && work(e, &e->more, 4, true) &&
-              work(e, &e->exact_id, MUSE_MAX_CANDIDATES * 4, true) && work(e, &e->exact, MUSE_MAX_CANDIDATES * F, true) && work(e, &e->n_exact, 4, true);
-    if (ok) *e->more = -1;
+    const size_t O = e->max_outputs, C = O * MUSE_MAX_CANDIDATES;
+    bool ok = work(e, &e->rough, O * e->n_rough * F, false) && work(e, &e->rough_id, O * e->n_rough * 4, false) &&
+              work(e, &e->best, C * 4, true) && work(e, &e->n_best, O * 4, true) && work(e, &e->more, O * 4, true) &&
+              work(e, &e->exact_id, C * 4, true) && work(e, &e->exact, C * F, true) && work(e, &e->n_exact, O * 4, true);
+    for (size_t i = 0; ok && i < O; i++) e->more[i] = -1;
     return ok && work(e, &e->ring, (size_t)e->n_window * MUSE_RING_LAYER, false) && work(e, &e->pages, e->max_pages * sizeof(uint64_t), true) &&
            work(e, &e->embd, B * D * F, true) && work(e, &e->res, B * D * F, false) && work(e, &e->cur, B * D * F, false) &&
            work(e, &e->x, B * D / 64 * sizeof(muse_act), false) && work(e, &e->attn, B * q / 64 * sizeof(muse_act), false) &&
@@ -202,7 +207,7 @@ static bool alloc_work(muse_engine *e) {
            work(e, &e->ffn_gate, B * ff * F, false) && work(e, &e->ffn_up, B * ff * F, false) &&
            work(e, &e->wide_q, B * wide, false) && work(e, &e->wide_scale, B * wide / 256 * F, false) &&
            work(e, &e->part_o, P * 128 * F, false) && work(e, &e->part_ml, P * 2 * F, false) &&
-           work(e, &e->out, D * F, true) && muse_reserve(e, 1) == 0;
+           work(e, &e->out, O * D * F, true) && muse_reserve(e, 1) == 0;
 }
 
 static bool fits(const muse_engine *e, const void *p, size_t bytes) {
@@ -214,12 +219,12 @@ static bool fits(const muse_engine *e, const void *p, size_t bytes) {
  * through the matrices as they were loaded, and compares what the kernels touch for the largest
  * number of tokens with the size of the buffers. */
 static bool sizes_fit(const muse_engine *e) {
-    const size_t B = e->max_batch, F = sizeof(float);
+    const size_t B = e->max_batch, F = sizeof(float), O = e->max_outputs, C = O * MUSE_MAX_CANDIDATES;
     bool ok = fits(e, e->ring, (size_t)e->n_window * MUSE_RING_LAYER) && fits(e, e->pages, (size_t)e->max_pages * sizeof(uint64_t)) &&
               fits(e, e->part_o, (size_t)16 * 32 * MUSE_MAX_PARTS * 128 * F) && fits(e, e->part_ml, (size_t)16 * 32 * MUSE_MAX_PARTS * 2 * F) &&
-              fits(e, e->embd, B * e->D * F) && fits(e, e->res, B * e->D * F) && fits(e, e->out, e->D * F) &&
-              fits(e, e->rough, n_rough(e) * F) && fits(e, e->rough_id, n_rough(e) * 4) && fits(e, e->x, e->D / 64 * sizeof(muse_act)) &&
-              fits(e, e->best, MUSE_MAX_CANDIDATES * 4) && fits(e, e->exact_id, MUSE_MAX_CANDIDATES * 4) && fits(e, e->exact, MUSE_MAX_CANDIDATES * F);
+              fits(e, e->embd, B * e->D * F) && fits(e, e->res, B * e->D * F) && fits(e, e->out, O * e->D * F) &&
+              fits(e, e->rough, O * n_rough(e) * F) && fits(e, e->rough_id, O * n_rough(e) * 4) && fits(e, e->x, O * e->D / 64 * sizeof(muse_act)) &&
+              fits(e, e->best, C * 4) && fits(e, e->exact_id, C * 4) && fits(e, e->exact, C * F);
     for (uint32_t il = 0; il < e->gguf.n_layer && ok; il++) {
         const muse_layer *L = &e->layers[il];
         const struct { const muse_mat *m; const muse_act *in; const float *out; } uses[] = {
@@ -256,16 +261,18 @@ static bool enough_memory(const muse_engine *e) {
     uint32_t window = 0;
     for (uint32_t il = 0; il < e->gguf.n_layer; il++) window += e->gguf.is_swa[il];
     const uint64_t weights = e->gguf.file_size - e->t_embd->nbytes; /* the input table stays in the file */
-    const uint64_t need = weights + (uint64_t)e->gguf.n_vocab * e->D / 6 +
+    const uint64_t on_card = weights + muse_drafter_weights(e);
+    const uint64_t need = weights + muse_drafter_bytes(e) + (uint64_t)e->gguf.n_vocab * e->D / 6 +
                           window * (uint64_t)MUSE_RING_LAYER + pages * (e->gguf.n_layer - window) * MUSE_PAGE_LAYER + 512 * mib;
     /* vram_cap is what was free on the card at the start, without 512 MB for the desktop. Only weights go there. */
-    const uint64_t card = e->rt.vram_cap < weights ? e->rt.vram_cap : weights;
+    const uint64_t card = e->rt.vram_cap < on_card ? e->rt.vram_cap : on_card;
     /* The graphics driver keeps memory of programs that have ended, and gives it to the next one */
     const uint64_t system = meminfo("MemAvailable") + meminfo("GPUReclaim"), spare = 1024 * mib;
     if (!system || need + spare <= system + card) return true;
-    fprintf(stderr, "[muse] not enough memory: the model and a context of %u tokens need %.1f GB, and %.1f GB should stay free for "
-            "other programs. There are %.1f GB: %.1f GB on the card and %.1f GB of system memory. Close programs or take a smaller context.\n",
-            e->max_ctx, (double)need / 1e9, (double)spare / 1e9, (double)(system + card) / 1e9, (double)card / 1e9, (double)system / 1e9);
+    fprintf(stderr, "[muse] not enough memory: the model%s and a context of %u tokens need %.1f GB, and %.1f GB should stay free for "
+            "other programs. There are %.1f GB: %.1f GB on the card and %.1f GB of system memory. Close programs%s or take a smaller context.\n",
+            e->drafter ? ", the drafter" : "", e->max_ctx, (double)need / 1e9, (double)spare / 1e9, (double)(system + card) / 1e9,
+            (double)card / 1e9, (double)system / 1e9, e->drafter ? ", leave out the drafter" : "");
     return false;
 }
 
@@ -278,6 +285,13 @@ static bool load_all(muse_engine *e, const muse_load_opts *opts) {
     e->kv_dim = g->n_head_kv * g->head_dim;
     e->max_ctx = opts->max_ctx ? opts->max_ctx : 131072;
     e->max_batch = MUSE_MAX_BATCH;
+    e->max_outputs = 1;
+    if (opts->drafter_path) {
+        if (muse_drafter_open(e, opts->drafter_path) != 0) return false;
+        e->n_draft = opts->n_draft ? opts->n_draft : 7;
+        if (e->n_draft > MUSE_MAX_DRAFT) e->n_draft = MUSE_MAX_DRAFT;
+        e->max_outputs = e->n_draft + 1;
+    }
     if (!(e->tokens = malloc(e->max_ctx * sizeof(int32_t)))) return false;
 
     if (!(e->t_embd = find_tensor(e, "token_embd.weight", g->n_vocab, e->D)) ||
@@ -298,10 +312,10 @@ static bool load_all(muse_engine *e, const muse_load_opts *opts) {
     char path[4096];
     int len = snprintf(path, sizeof(path), "%s%s", opts->q1f_path ? opts->q1f_path : opts->gguf_path, opts->q1f_path ? "" : ".q1f");
     if (len < 0 || (size_t)len >= sizeof(path) || !load_q1f(e, path)) return false;
-    if (e->t_output->type == MUSE_T_IQ3_S && !(e->output = load(e, e->t_output, false))) return false;
+    if (e->t_output->type < MUSE_N_TYPES && e->k_exact[e->t_output->type] >= 0 && !(e->output = load(e, e->t_output, false))) return false;
     if (!load_norm(e, &e->output_norm, "output_norm.weight", e->D)) return false;
     for (uint32_t il = 0; il < g->n_layer; il++) if (!load_layer(e, il)) return false;
-    return alloc_work(e) && sizes_fit(e);
+    return alloc_work(e) && sizes_fit(e) && (!e->drafter || muse_drafter_load(e) == 0);
 }
 
 muse_engine *muse_engine_load(const muse_load_opts *opts) {
@@ -318,6 +332,7 @@ void muse_engine_free(muse_engine *e) {
     if (!e) return;
     drm_rt_shutdown(&e->rt); /* also gives back all graphics memory */
     if (e->map) munmap((void *)e->map, e->gguf.file_size);
+    muse_drafter_free(e);
     muse_gguf_close(&e->gguf);
     free(e->tokens);
     free(e);

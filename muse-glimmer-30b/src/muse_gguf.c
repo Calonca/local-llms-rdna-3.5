@@ -216,14 +216,44 @@ static double fr_read_num(freader *r, uint32_t vt) {
     if (vt == 4) return (double)fr_u32(r);
     if (vt == 5) { int32_t v = 0; fr_read(r, &v, 4); return (double)v; }
     if (vt == 6) return (double)fr_f32(r);
+    if (vt == 7) return (double)fr_u8(r);
     if (vt == 10) return (double)fr_u64(r);
     if (vt == 12) { double v = 0; fr_read(r, &v, 8); return v; }
     fr_skip_val(r, vt);
     return 0.0;
 }
 
-int muse_gguf_open(muse_gguf *g, const char *path) {
+/* Returns false for a key that the engine does not need, without reading its value */
+static bool read_drafter_key(muse_drafter_info *d, freader *r, const char *key, uint32_t vt) {
+    const struct { const char *key; uint32_t *out; } whole[] = {
+        { "dflash.block_count", &d->n_layer }, { "dflash.embedding_length", &d->n_embd }, { "dflash.feed_forward_length", &d->n_ff },
+        { "dflash.attention.head_count", &d->n_head }, { "dflash.attention.head_count_kv", &d->n_head_kv },
+        { "dflash.attention.key_length", &d->head_dim }, { "dflash.attention.sliding_window", &d->window },
+        { "dflash.attention.causal", &d->causal }, { "dflash.block_size", &d->block }, { "dflash.conv_kernel_size", &d->conv_tokens },
+        { "dflash.conv_group_size", &d->conv_group }, { "dflash.selector_rank", &d->rank }, { "dflash.selector_top_k", &d->top_k } };
+    const struct { const char *key; float *out; } real[] = {
+        { "dflash.attention.layer_norm_rms_epsilon", &d->rms_eps }, { "dflash.rope.freq_base", &d->rope_freq_base },
+        { "dflash.logit_scale", &d->logit_scale }, { "dflash.final_logit_softcapping", &d->final_logit_softcap } };
+    for (size_t i = 0; i < sizeof(whole) / sizeof(whole[0]); i++)
+        if (!strcmp(key, whole[i].key)) { *whole[i].out = (uint32_t)fr_read_num(r, vt); return true; }
+    for (size_t i = 0; i < sizeof(real) / sizeof(real[0]); i++)
+        if (!strcmp(key, real[i].key)) { *real[i].out = (float)fr_read_num(r, vt); return true; }
+    if (!strcmp(key, "tokenizer.ggml.mask_token_id")) { d->mask_id = (int32_t)fr_read_num(r, vt); return true; }
+    if (strcmp(key, "dflash.target_layers") != 0 || vt != 9) return false;
+    uint32_t et = fr_u32(r);
+    uint64_t count = fr_u64(r);
+    for (uint64_t i = 0; i < count && !r->failed; i++) {
+        uint32_t layer = (uint32_t)fr_read_num(r, et);
+        if (i < 8) d->taps[i] = layer;
+    }
+    d->n_taps = count < 1000 ? (uint32_t)count : 1000;
+    return true;
+}
+
+/* d: NULL for a model, else the file must be a drafter */
+static int open_file(muse_gguf *g, muse_drafter_info *d, const char *path) {
     memset(g, 0, sizeof(*g));
+    if (d) memset(d, 0, sizeof(*d));
     g->fd = open(path, O_RDONLY);
     if (g->fd < 0) { perror("muse_gguf_open"); return -1; }
     struct stat st;
@@ -336,13 +366,13 @@ int muse_gguf_open(muse_gguf *g, const char *path) {
             } else {
                 fr_skip_array(&r, cnt, et);
             }
-        } else {
+        } else if (!d || !read_drafter_key(d, &r, key, vt)) {
             fr_skip_val(&r, vt);
         }
     }
 
-    if (r.failed || strcmp(arch, "muse-glimmer") != 0) {
-        fprintf(stderr, "[muse_gguf] %s: %s\n", path, r.failed ? "the file is cut short" : "not a Muse Glimmer model");
+    if (r.failed || strcmp(arch, d ? "dflash" : "muse-glimmer") != 0) {
+        fprintf(stderr, "[muse_gguf] %s: %s\n", path, r.failed ? "the file is cut short" : d ? "not a DFlash drafter" : "not a Muse Glimmer model");
         muse_gguf_close(g);
         return -1;
     }
@@ -406,6 +436,9 @@ int muse_gguf_open(muse_gguf *g, const char *path) {
     }
     return 0;
 }
+
+int muse_gguf_open(muse_gguf *g, const char *path) { return open_file(g, NULL, path); }
+int muse_gguf_open_drafter(muse_gguf *g, muse_drafter_info *d, const char *path) { return open_file(g, d, path); }
 
 void muse_gguf_close(muse_gguf *g) {
     if (g->fd >= 0) close(g->fd);

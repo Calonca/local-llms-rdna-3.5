@@ -1,5 +1,5 @@
-/* A matrix times the inputs of 97 to 256 tokens at once, for the formats IQ2_XXS, IQ2_S, IQ3_XXS,
- * IQ3_S and Q4_K of ggml: most of a long prompt.
+/* A matrix times the inputs of 97 to 256 tokens at once, for the formats IQ2_XXS, IQ2_XS, IQ2_S,
+ * IQ3_XXS, IQ3_S, IQ1_S, IQ4_XS, Q4_K and Q5_K of ggml: most of a long prompt.
  *
  * The inputs are first put in another order, so that a group reads the same weights position of all
  * its tokens in one go. One scale covers 256 values instead of 64:
@@ -114,6 +114,33 @@ static inline uint4_t decode_iq3s_16_al_int(__local const uint32_t *w32, uint32_
         apply_sgn4_s8(g3, s1 >> 4));
 }
 
+static inline uint4_t decode_iq2xs_16_al_int(__local const uint32_t *w32, uint32_t ib32, uint32_t part,
+                                             __local const uint64_t *l_grid, int32_t *sc_out)
+{
+    uint32_t q = w32[ib32 * 2u + part], sc = w32[16u + (ib32 >> 2)] >> ((ib32 & 3u) * 8u + part * 4u);
+    *sc_out = (int32_t)(1u + 2u * (sc & 0xFu));
+    uint64_t g0 = l_grid[q & 511u], g1 = l_grid[(q >> 16) & 511u];
+    uint8_t  s0 = fast_ksign_iq2xs((q >> 9) & 127u), s1 = fast_ksign_iq2xs(q >> 25);
+    return (uint4_t)(
+        apply_sgn4_s8((uint32_t)g0,         s0 & 15u),
+        apply_sgn4_s8((uint32_t)(g0 >> 32), s0 >> 4),
+        apply_sgn4_s8((uint32_t)g1,         s1 & 15u),
+        apply_sgn4_s8((uint32_t)(g1 >> 32), s1 >> 4));
+}
+
+static inline uint4_t decode_iq1s_16_al_int(__local const uint32_t *w32, uint32_t ib32, uint32_t part,
+                                            __local const uint32_t *l_grid, int32_t *sc_out)
+{
+    const uint32_t M = 0x0F0F0F0Fu;
+    uint32_t q  = w32[ib32] >> (part * 16u);
+    uint32_t qh = (w32[8u + (ib32 >> 1)] >> ((ib32 & 1u) * 16u)) & 0xFFFFu, neg = qh >> 15;
+    uint32_t h  = qh >> (part * 6u);
+    *sc_out = (int32_t)(1u + 2u * ((qh >> 12) & 7u));
+    uint32_t g0 = l_grid[(q & 0xFFu) | ((h & 7u) << 8)], g1 = l_grid[((q >> 8) & 0xFFu) | (((h >> 3) & 7u) << 8)];
+    return (uint4_t)(mt_iq1_half(g0 & M, neg), mt_iq1_half((g0 >> 4) & M, neg),
+                     mt_iq1_half(g1 & M, neg), mt_iq1_half((g1 >> 4) & M, neg));
+}
+
 /* As decode_q4k_dm in ../common/iq_decode.cl, but the scales and offsets stay whole numbers */
 static inline void decode_q4k_int(uint32_t s0, uint32_t s1, uint32_t s2, uint32_t gi,
                                   int32_t *sc0, int32_t *mm0, int32_t *sc1, int32_t *mm1)
@@ -223,17 +250,18 @@ __kernel void repack_q8_64_to_256(
         } \
     } while (0)
 
-#define WMMA256_S256_Q4K(HI, TB, IACC, ACC) \
+/* FIRST and SGN: for weights with or without a sign. MIN: the weights have an offset. */
+#define WMMA256_S256_K(HI, TB, IACC, ACC, FIRST, SGN, MIN) \
     do { \
         uint32_t _tk = (TB) + id16; \
         int4_v _axa = __builtin_bit_cast(int4_v, l_xq[(HI) * 2u + 0u][_tk]); \
         int4_v _axb = __builtin_bit_cast(int4_v, l_xq[(HI) * 2u + 1u][_tk]); \
-        int8_v _c = wmma_su_z(_axa, bwa); \
-        _c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, _axb, 0, bwb, _c, 0); \
+        int8_v _c = FIRST(_axa, bwa); \
+        _c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, _axb, (SGN), bwb, _c, 0); \
         _Pragma("unroll") \
         for (int _i = 0; _i < 8; _i++) { \
             (IACC)[_i] = mad_i24(sc, _c[_i], (IACC)[_i]); \
-            (ACC)[_i] += mf * l_sqf[(HI)][(TB) + hi16 + (uint32_t)(_i * 2)]; \
+            if (MIN) (ACC)[_i] += mf * l_sqf[(HI)][(TB) + hi16 + (uint32_t)(_i * 2)]; \
         } \
     } while (0)
 
@@ -245,7 +273,7 @@ __kernel void repack_q8_64_to_256(
         } \
     } while (0)
 
-/* IQ2_XXS, IQ3_XXS and IQ3_S: one scale per 32 weights */
+/* IQ2_XXS, IQ3_XXS, IQ3_S and IQ1_S: one scale per 32 weights */
 #define DEFINE_WMMA256_S256_1SC(SUFFIX, BLK_BYTES, BLK_U32, BLK_U32_PAD, DEC16_AL, DS_MUL, GRID_T, GRID_SRC, GRID_N) \
 __attribute__((reqd_work_group_size(256, 1, 1))) \
 __kernel void dense_wmma256_s256_##SUFFIX( \
@@ -367,7 +395,7 @@ __kernel void dense_wmma256_s256_##SUFFIX( \
     } \
 }
 
-/* IQ2_S: two scales per 32 weights */
+/* IQ2_S and IQ2_XS: two scales per 32 weights */
 #define DEFINE_WMMA256_S256_2SC(SUFFIX, BLK_BYTES, BLK_U32, BLK_U32_PAD, DEC16_AL, DS_MUL, GRID_T, GRID_SRC, GRID_N) \
 __attribute__((reqd_work_group_size(256, 1, 1))) \
 __kernel void dense_wmma256_s256_##SUFFIX( \
@@ -494,118 +522,153 @@ DEFINE_WMMA256_S256_1SC(iq2xxs,  66, 16, 17, decode_iq2xxs_16_al_int, 0.125f, ui
 DEFINE_WMMA256_S256_1SC(iq3xxs,  98, 24, 25, decode_iq3xxs_16_al_int, 0.25f,  uint32_t, iq3xxs_grid,  256)
 DEFINE_WMMA256_S256_1SC(iq3s,   110, 27, 27, decode_iq3s_16_al_int,   1.0f,   uint32_t, iq3s_grid,    512)
 DEFINE_WMMA256_S256_2SC(iq2s,    82, 20, 21, decode_iq2s_16_al_int,   0.125f, uint64_t, iq2s_grid,   1024)
+DEFINE_WMMA256_S256_1SC(iq1s,    50, 12, 13, decode_iq1s_16_al_int,   0.125f, uint32_t, iq1s_grid_gpu, 2048)
+DEFINE_WMMA256_S256_2SC(iq2xs,   74, 18, 19, decode_iq2xs_16_al_int,  0.125f, uint64_t, iq2xs_grid,   512)
 
-__attribute__((reqd_work_group_size(256, 1, 1)))
-__kernel void dense_wmma256_s256_q4k(
-    __global const uint8_t *W,
-    __global const uint4_t *X_qs,
-    __global const float   *X_sc,
-    __global float         *Y,
-    uint32_t N, uint32_t K, uint32_t B)
-{
-    uint32_t lid  = lid_x(), wave = __builtin_amdgcn_readfirstlane(lid >> 5), lane = lid & 31u;
-    uint32_t id16 = lane & 15u, hi16 = lane >> 4;
-    uint32_t w_r  = wave & 1u, w_t = wave >> 1;
-    uint32_t grp  = wg_x();
-    uint32_t b0   = wg_y() * 256u;
-    if (b0 >= B) return;
-    uint32_t cn   = (B - b0 < 256u) ? (B - b0) : 256u;
-    uint32_t r_me = w_r * 16u + id16;
-    uint32_t row  = grp * 32u + r_me;
-    uint32_t tb   = w_t * 64u;
-    bool do_t0 = (tb < cn), do_t1 = (tb + 16u < cn), do_t2 = (tb + 32u < cn), do_t3 = (tb + 48u < cn);
-    uint32_t nb   = K >> 8;
+/* 16 weights of a block in local memory: half `part` of the 32 weights 2 * gi + hi */
+static inline uint4_t k_16_q4k(__local const uint32_t *w, uint32_t gi, uint32_t hi, uint32_t part, __local const uint32_t *grid) {
     const uint32_t M4 = 0x0F0F0F0Fu;
-
-    __local uint32_t l_wblk[32][36];
-    __local uint4_t  l_w[4][32];
-    __local int32_t  l_sc[2][32], l_mm[2][32];
-    __local uint4_t  l_xq[4][256];
-    __local float    l_xs[256], l_sqf[2][256];
-
-    float acc0[8] = {0,0,0,0,0,0,0,0};
-    float acc1[8] = {0,0,0,0,0,0,0,0};
-    float acc2[8] = {0,0,0,0,0,0,0,0};
-    float acc3[8] = {0,0,0,0,0,0,0,0};
-
-    #pragma clang loop unroll(disable)
-    for (uint32_t bi = 0; bi < nb; bi++) {
-        for (uint32_t r = wave; r < 32u; r += 8u) {
-            uint32_t gr = grp * 32u + r;
-            if (gr < N) {
-                const __global uint32_t *src = (const __global uint32_t *)(W + ((uint64_t)gr * nb + bi) * 144ULL);
-                l_wblk[r][lane] = src[lane];
-                if (lane < 4u) l_wblk[r][32u + lane] = src[32u + lane];
-            }
-        }
-        l_xs[lid] = (lid < cn) ? X_sc[(uint64_t)bi * B + (b0 + lid)] : 0.0f;
-        wg_barrier();
-        uint32_t hdr0 = l_wblk[r_me][0];
-        float d_r  = f16_to_f32((uint16_t)(hdr0 & 0xFFFFu));
-        float dm_r = f16_to_f32((uint16_t)(hdr0 >> 16));
-        int32_t iacc0[8] = {0,0,0,0,0,0,0,0};
-        int32_t iacc1[8] = {0,0,0,0,0,0,0,0};
-        int32_t iacc2[8] = {0,0,0,0,0,0,0,0};
-        int32_t iacc3[8] = {0,0,0,0,0,0,0,0};
-        #pragma clang loop unroll(disable)
-        for (uint32_t gi = 0; gi < 4u; gi++) {
-            uint4_t x0 = (uint4_t)(0u,0u,0u,0u), x1 = (uint4_t)(0u,0u,0u,0u);
-            uint4_t x2 = (uint4_t)(0u,0u,0u,0u), x3 = (uint4_t)(0u,0u,0u,0u);
-            if (lid < cn) {
-                uint64_t xb = ((uint64_t)(bi * 4u + gi) * 4u) * B + (b0 + lid);
-                x0 = X_qs[xb + 0u * (uint64_t)B];
-                x1 = X_qs[xb + 1u * (uint64_t)B];
-                x2 = X_qs[xb + 2u * (uint64_t)B];
-                x3 = X_qs[xb + 3u * (uint64_t)B];
-            }
-            if (lid < 128u) {
-                uint32_t rw = lid & 31u, q4 = lid >> 5, hi = q4 >> 1, part = q4 & 1u;
-                uint32_t sh = hi * 4u, base = 4u + gi * 8u + part * 4u;
-                l_w[q4][rw] = (uint4_t)(
-                    (l_wblk[rw][base + 0u] >> sh) & M4,
-                    (l_wblk[rw][base + 1u] >> sh) & M4,
-                    (l_wblk[rw][base + 2u] >> sh) & M4,
-                    (l_wblk[rw][base + 3u] >> sh) & M4);
-                if (part == 0u) {
-                    int32_t sc0, mm0, sc1, mm1;
-                    decode_q4k_int(l_wblk[rw][1], l_wblk[rw][2], l_wblk[rw][3], gi, &sc0, &mm0, &sc1, &mm1);
-                    l_sc[hi][rw] = hi ? sc1 : sc0;
-                    l_mm[hi][rw] = hi ? mm1 : mm0;
-                }
-            }
-            l_xq[0][lid] = x0; l_xq[1][lid] = x1; l_xq[2][lid] = x2; l_xq[3][lid] = x3;
-            float xs = l_xs[lid];
-            l_sqf[0][lid] = (lid < cn) ? ((float)sum_q8_32(x0, x1) * xs) : 0.0f;
-            l_sqf[1][lid] = (lid < cn) ? ((float)sum_q8_32(x2, x3) * xs) : 0.0f;
-            wg_barrier();
-            if (do_t0) {
-                #pragma clang loop unroll(disable)
-                for (uint32_t _hi = 0; _hi < 2u; _hi++) {
-                    int4_v bwa = __builtin_bit_cast(int4_v, l_w[_hi * 2u + 0u][r_me]);
-                    int4_v bwb = __builtin_bit_cast(int4_v, l_w[_hi * 2u + 1u][r_me]);
-                    int32_t sc = l_sc[_hi][r_me];
-                    float mf = -(dm_r * (float)l_mm[_hi][r_me]);
-                    WMMA256_S256_Q4K(_hi, tb,       iacc0, acc0);
-                    if (do_t1) WMMA256_S256_Q4K(_hi, tb + 16u, iacc1, acc1);
-                    if (do_t2) WMMA256_S256_Q4K(_hi, tb + 32u, iacc2, acc2);
-                    if (do_t3) WMMA256_S256_Q4K(_hi, tb + 48u, iacc3, acc3);
-                }
-            }
-            if (gi < 3u) wg_barrier();
-        }
-        if (do_t0) {
-            _Pragma("unroll")
-            for (int _i = 0; _i < 8; _i++) acc0[_i] += (d_r * l_xs[tb + 0u  + hi16 + (uint32_t)(_i * 2)]) * (float)iacc0[_i];
-            if (do_t1) { _Pragma("unroll") for (int _i = 0; _i < 8; _i++) acc1[_i] += (d_r * l_xs[tb + 16u + hi16 + (uint32_t)(_i * 2)]) * (float)iacc1[_i]; }
-            if (do_t2) { _Pragma("unroll") for (int _i = 0; _i < 8; _i++) acc2[_i] += (d_r * l_xs[tb + 32u + hi16 + (uint32_t)(_i * 2)]) * (float)iacc2[_i]; }
-            if (do_t3) { _Pragma("unroll") for (int _i = 0; _i < 8; _i++) acc3[_i] += (d_r * l_xs[tb + 48u + hi16 + (uint32_t)(_i * 2)]) * (float)iacc3[_i]; }
-        }
-        if (bi + 1u < nb) wg_barrier();
-    }
-    if (row < N && do_t0) {
-        WMMA64_STORE_TILE(tb, acc0);
-        if (do_t1) WMMA64_STORE_TILE(tb + 16u, acc1);
-        if (do_t2) WMMA64_STORE_TILE(tb + 32u, acc2);
-        if (do_t3) WMMA64_STORE_TILE(tb + 48u, acc3);
-    }
+    uint32_t sh = hi * 4u, base = 4u + gi * 8u + part * 4u;
+    return (uint4_t)((w[base + 0u] >> sh) & M4, (w[base + 1u] >> sh) & M4, (w[base + 2u] >> sh) & M4, (w[base + 3u] >> sh) & M4);
 }
+static inline uint4_t k_16_q5k(__local const uint32_t *w, uint32_t gi, uint32_t hi, uint32_t part, __local const uint32_t *grid) {
+    const uint32_t H = 0x01010101u;
+    uint32_t bit = gi * 2u + hi, at = 4u + part * 4u;
+    uint4_t high = (uint4_t)((w[at + 0u] >> bit) & H, (w[at + 1u] >> bit) & H, (w[at + 2u] >> bit) & H, (w[at + 3u] >> bit) & H);
+    return k_16_q4k(w + 8, gi, hi, part, grid) | (high << 4);
+}
+static inline uint4_t k_16_iq4xs(__local const uint32_t *w, uint32_t gi, uint32_t hi, uint32_t part, __local const uint32_t *grid) {
+    uint32_t sh = part * 4u, base = 2u + gi * 8u + hi * 4u;
+    return (uint4_t)(mt_iq4_look(w[base + 0u] >> sh, grid), mt_iq4_look(w[base + 1u] >> sh, grid),
+                     mt_iq4_look(w[base + 2u] >> sh, grid), mt_iq4_look(w[base + 3u] >> sh, grid));
+}
+
+/* Their scale and offset as whole numbers */
+static inline void k_scales_q4k(__local const uint32_t *w, uint32_t gi, uint32_t hi, int32_t *sc, int32_t *mm) {
+    int32_t sc0, mm0, sc1, mm1;
+    decode_q4k_int(w[1], w[2], w[3], gi, &sc0, &mm0, &sc1, &mm1);
+    *sc = hi ? sc1 : sc0;
+    *mm = hi ? mm1 : mm0;
+}
+static inline void k_scales_iq4xs(__local const uint32_t *w, uint32_t gi, uint32_t hi, int32_t *sc, int32_t *mm) {
+    uint32_t ib = gi * 2u + hi;
+    *sc = (int32_t)(((w[1] >> (ib * 4u)) & 15u) | (((w[0] >> (16u + ib * 2u)) & 3u) << 4)) - 32;
+    *mm = 0;
+}
+
+/* Q4_K, Q5_K and IQ4_XS: blocks of more than 128 bytes, WORDS times 4 */
+#define DEFINE_WMMA256_S256_K(SUFFIX, WORDS, WEIGHTS16, SCALES, FIRST, SGN, MIN, GRID_SRC, GRID_N) \
+__attribute__((reqd_work_group_size(256, 1, 1))) \
+__kernel void dense_wmma256_s256_##SUFFIX( \
+    __global const uint8_t *W, \
+    __global const uint4_t *X_qs, \
+    __global const float   *X_sc, \
+    __global float         *Y, \
+    uint32_t N, uint32_t K, uint32_t B) \
+{ \
+    uint32_t lid  = lid_x(), wave = __builtin_amdgcn_readfirstlane(lid >> 5), lane = lid & 31u; \
+    uint32_t id16 = lane & 15u, hi16 = lane >> 4; \
+    uint32_t w_r  = wave & 1u, w_t = wave >> 1; \
+    uint32_t grp  = wg_x(); \
+    uint32_t b0   = wg_y() * 256u; \
+    if (b0 >= B) return; \
+    uint32_t cn   = (B - b0 < 256u) ? (B - b0) : 256u; \
+    uint32_t r_me = w_r * 16u + id16; \
+    uint32_t row  = grp * 32u + r_me; \
+    uint32_t tb   = w_t * 64u; \
+    bool do_t0 = (tb < cn), do_t1 = (tb + 16u < cn), do_t2 = (tb + 32u < cn), do_t3 = (tb + 48u < cn); \
+    uint32_t nb   = K >> 8; \
+ \
+    __local uint32_t l_grid[GRID_N]; \
+    __local uint32_t l_wblk[32][WORDS]; \
+    __local uint4_t  l_w[4][32]; \
+    __local int32_t  l_sc[2][32], l_mm[2][32]; \
+    __local uint4_t  l_xq[4][256]; \
+    __local float    l_xs[256], l_sqf[2][256]; \
+ \
+    if ((GRID_N) > 1) for (uint32_t i = lid; i < (uint32_t)(GRID_N); i += 256u) l_grid[i] = GRID_SRC[i]; \
+    float acc0[8] = {0,0,0,0,0,0,0,0}; \
+    float acc1[8] = {0,0,0,0,0,0,0,0}; \
+    float acc2[8] = {0,0,0,0,0,0,0,0}; \
+    float acc3[8] = {0,0,0,0,0,0,0,0}; \
+ \
+    _Pragma("clang loop unroll(disable)") \
+    for (uint32_t bi = 0; bi < nb; bi++) { \
+        for (uint32_t r = wave; r < 32u; r += 8u) { \
+            uint32_t gr = grp * 32u + r; \
+            if (gr < N) { \
+                const __global uint32_t *src = (const __global uint32_t *)(W + ((uint64_t)gr * nb + bi) * (uint64_t)((WORDS) * 4u)); \
+                l_wblk[r][lane] = src[lane]; \
+                if (lane < (uint32_t)(WORDS) - 32u) l_wblk[r][32u + lane] = src[32u + lane]; \
+            } \
+        } \
+        l_xs[lid] = (lid < cn) ? X_sc[(uint64_t)bi * B + (b0 + lid)] : 0.0f; \
+        wg_barrier(); \
+        uint32_t hdr0 = l_wblk[r_me][0]; \
+        float d_r  = f16_to_f32((uint16_t)(hdr0 & 0xFFFFu)); \
+        float dm_r = f16_to_f32((uint16_t)(hdr0 >> 16)); \
+        int32_t iacc0[8] = {0,0,0,0,0,0,0,0}; \
+        int32_t iacc1[8] = {0,0,0,0,0,0,0,0}; \
+        int32_t iacc2[8] = {0,0,0,0,0,0,0,0}; \
+        int32_t iacc3[8] = {0,0,0,0,0,0,0,0}; \
+        _Pragma("clang loop unroll(disable)") \
+        for (uint32_t gi = 0; gi < 4u; gi++) { \
+            uint4_t x0 = (uint4_t)(0u,0u,0u,0u), x1 = (uint4_t)(0u,0u,0u,0u); \
+            uint4_t x2 = (uint4_t)(0u,0u,0u,0u), x3 = (uint4_t)(0u,0u,0u,0u); \
+            if (lid < cn) { \
+                uint64_t xb = ((uint64_t)(bi * 4u + gi) * 4u) * B + (b0 + lid); \
+                x0 = X_qs[xb + 0u * (uint64_t)B]; \
+                x1 = X_qs[xb + 1u * (uint64_t)B]; \
+                x2 = X_qs[xb + 2u * (uint64_t)B]; \
+                x3 = X_qs[xb + 3u * (uint64_t)B]; \
+            } \
+            if (lid < 128u) { \
+                uint32_t rw = lid & 31u, q4 = lid >> 5, hi = q4 >> 1, part = q4 & 1u; \
+                l_w[q4][rw] = WEIGHTS16(l_wblk[rw], gi, hi, part, l_grid); \
+                if (part == 0u) { \
+                    int32_t sc, mm; \
+                    SCALES(l_wblk[rw], gi, hi, &sc, &mm); \
+                    l_sc[hi][rw] = sc; \
+                    l_mm[hi][rw] = mm; \
+                } \
+            } \
+            l_xq[0][lid] = x0; l_xq[1][lid] = x1; l_xq[2][lid] = x2; l_xq[3][lid] = x3; \
+            float xs = l_xs[lid]; \
+            l_sqf[0][lid] = (lid < cn) ? ((float)sum_q8_32(x0, x1) * xs) : 0.0f; \
+            l_sqf[1][lid] = (lid < cn) ? ((float)sum_q8_32(x2, x3) * xs) : 0.0f; \
+            wg_barrier(); \
+            if (do_t0) { \
+                _Pragma("clang loop unroll(disable)") \
+                for (uint32_t _hi = 0; _hi < 2u; _hi++) { \
+                    int4_v bwa = __builtin_bit_cast(int4_v, l_w[_hi * 2u + 0u][r_me]); \
+                    int4_v bwb = __builtin_bit_cast(int4_v, l_w[_hi * 2u + 1u][r_me]); \
+                    int32_t sc = l_sc[_hi][r_me]; \
+                    float mf = -(dm_r * (float)l_mm[_hi][r_me]); \
+                    WMMA256_S256_K(_hi, tb,       iacc0, acc0, FIRST, SGN, MIN); \
+                    if (do_t1) WMMA256_S256_K(_hi, tb + 16u, iacc1, acc1, FIRST, SGN, MIN); \
+                    if (do_t2) WMMA256_S256_K(_hi, tb + 32u, iacc2, acc2, FIRST, SGN, MIN); \
+                    if (do_t3) WMMA256_S256_K(_hi, tb + 48u, iacc3, acc3, FIRST, SGN, MIN); \
+                } \
+            } \
+            if (gi < 3u) wg_barrier(); \
+        } \
+        if (do_t0) { \
+            _Pragma("unroll") \
+            for (int _i = 0; _i < 8; _i++) acc0[_i] += (d_r * l_xs[tb + 0u  + hi16 + (uint32_t)(_i * 2)]) * (float)iacc0[_i]; \
+            if (do_t1) { _Pragma("unroll") for (int _i = 0; _i < 8; _i++) acc1[_i] += (d_r * l_xs[tb + 16u + hi16 + (uint32_t)(_i * 2)]) * (float)iacc1[_i]; } \
+            if (do_t2) { _Pragma("unroll") for (int _i = 0; _i < 8; _i++) acc2[_i] += (d_r * l_xs[tb + 32u + hi16 + (uint32_t)(_i * 2)]) * (float)iacc2[_i]; } \
+            if (do_t3) { _Pragma("unroll") for (int _i = 0; _i < 8; _i++) acc3[_i] += (d_r * l_xs[tb + 48u + hi16 + (uint32_t)(_i * 2)]) * (float)iacc3[_i]; } \
+        } \
+        if (bi + 1u < nb) wg_barrier(); \
+    } \
+    if (row < N && do_t0) { \
+        WMMA64_STORE_TILE(tb, acc0); \
+        if (do_t1) WMMA64_STORE_TILE(tb + 16u, acc1); \
+        if (do_t2) WMMA64_STORE_TILE(tb + 32u, acc2); \
+        if (do_t3) WMMA64_STORE_TILE(tb + 48u, acc3); \
+    } \
+}
+
+DEFINE_WMMA256_S256_K(q4k,   36, k_16_q4k,   k_scales_q4k,   wmma_su_z, 0, 1, mt_no_grid,   1)
+DEFINE_WMMA256_S256_K(q5k,   44, k_16_q5k,   k_scales_q4k,   wmma_su_z, 0, 1, mt_no_grid,   1)
+DEFINE_WMMA256_S256_K(iq4xs, 34, k_16_iq4xs, k_scales_iq4xs, wmma_ss_z, 1, 0, mt_iq4_grid, 16)

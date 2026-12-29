@@ -1,5 +1,5 @@
 /* dense_gemv_T, as in gemv_decode.cl, for more weight formats of ggml: IQ2_XS, Q2_K, Q2_0, IQ1_S,
- * IQ1_M, IQ4_XS and Q8_0.
+ * IQ1_M, IQ4_XS, Q5_K and Q8_0.
  *
  * Two functions describe a format. Both work on 256 weights:
  *   hdr_T(blk, ib32, &d, &dm)                  scales of the 32-weight group ib32
@@ -124,6 +124,25 @@ static inline uint4_t dec16_iq4xs(__global const uint8_t *b, uint32_t ib, uint32
                      mt_iq4_look(q.z >> sh, grid), mt_iq4_look(q.w >> sh, grid));
 }
 
+/* ---- Q5_K: 176 bytes. d, dmin, 12 bytes of scales and mins, 32 bytes of high bits, 128 bytes of 4 bits ---- */
+static inline void hdr_q5k(__global const uint8_t *b, uint32_t ib, float *d, float *dm) {
+    uint32_t h = mt_u32(b);
+    *d = f16_to_f32((uint16_t)(h & 0xFFFFu)); *dm = f16_to_f32((uint16_t)(h >> 16));
+}
+static inline uint4_t dec16_q5k(__global const uint8_t *b, uint32_t ib, uint32_t part,
+                                __local const uint32_t *grid, int32_t *sc, int32_t *mn) {
+    const uint32_t M = 0x0F0F0F0Fu, H = 0x01010101u;
+    uint32_t s = b[4u + (ib & 3u)], m = b[8u + (ib & 3u)], sh = (ib & 1u) * 4u;
+    if (ib < 4u) { *sc = (int32_t)(s & 63u); *mn = (int32_t)(m & 63u); }
+    else {
+        uint32_t lo = b[12u + (ib & 3u)];
+        *sc = (int32_t)((lo & 15u) | ((s >> 6) << 4)); *mn = (int32_t)((lo >> 4) | ((m >> 6) << 4));
+    }
+    uint4_t q = rd_u4_u16(b + 48u + (ib >> 1) * 32u + part * 16u), h = rd_u4_u16(b + 16u + part * 16u);
+    return (uint4_t)(((q.x >> sh) & M) | (((h.x >> ib) & H) << 4), ((q.y >> sh) & M) | (((h.y >> ib) & H) << 4),
+                     ((q.z >> sh) & M) | (((h.z >> ib) & H) << 4), ((q.w >> sh) & M) | (((h.w >> ib) & H) << 4));
+}
+
 /* ---- Q8_0: 8 blocks of 34 bytes ---- */
 static inline void hdr_q80(__global const uint8_t *b, uint32_t ib, float *d, float *dm) {
     *d = f16_to_f32(rd_u16(b + ib * 34u)); *dm = 0.0f;
@@ -180,3 +199,4 @@ DEFINE_MT_GEMV(iq1s,   50, 0, uint32_t, iq1s_grid_gpu, 2048)
 DEFINE_MT_GEMV(iq1m,   56, 0, uint32_t, iq1s_grid_gpu, 2048)
 DEFINE_MT_GEMV(iq4xs, 136, 0, uint32_t, mt_iq4_grid,     16)
 DEFINE_MT_GEMV(q80,   272, 0, uint32_t, mt_no_grid,       1)
+DEFINE_MT_GEMV(q5k,   176, 1, uint32_t, mt_no_grid,       1)
