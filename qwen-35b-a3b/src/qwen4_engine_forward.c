@@ -449,17 +449,36 @@ void q4e_load_single_tok_embd(qwen4_engine *e, int32_t id, float *dst2048) {
     q4e_dequant_tok_embd_row(e, id, dst2048);
 }
 
-/* Run full 40-layer trunk forward pass for tokens[pos0 .. pos0+B-1] (B <= Q4_MAX_BATCH).
+const char *q4e_batch_error(const qwen4_engine *e, uint32_t pos0, uint32_t B, uint32_t n_rep, uint32_t commit_all,
+                            bool scores_for_all, q4_lm_mode lm_mode)
+{
+    if (B == 0u || B > Q4_PREFILL_BATCH) return "a batch has 1 to 1024 tokens (Q4_PREFILL_BATCH)";
+    if (scores_for_all && B > Q4_MAX_BATCH) return "scores for each token are possible for at most 16 tokens (Q4_MAX_BATCH)";
+    if (!commit_all && B > Q4_MAX_BATCH) return "at most 16 tokens can wait for a decision (Q4_MAX_BATCH)";
+    if (n_rep > Q4_MAX_BATCH) return "more than 16 waiting tokens (Q4_MAX_BATCH)";
+    if (pos0 > e->max_ctx || B > e->max_ctx - pos0) return "the batch ends after the context";
+    if (lm_mode != e->lm_mode) return "the engine was created for another lm_mode";
+    return NULL;
+}
+
+/* Run full 40-layer trunk forward pass for tokens[pos0 .. pos0+B-1]
+ * (B <= Q4_PREFILL_BATCH, or Q4_MAX_BATCH with scores for all tokens or without commit_all).
  * If compute_lm_head: computes logits for ALL B tokens (or only last token if last_only).
  * Always saves h_nextn into buf_h_nextn[B, 8192].
  */
-void q4e_forward_trunk_batch(qwen4_engine *e,
+bool q4e_forward_trunk_batch(qwen4_engine *e,
                                 const int32_t *seq_tokens, uint32_t pos0, uint32_t B,
                                 uint32_t n_rep, uint32_t commit_all,
                                 uint32_t rep_indices, uint32_t k_split, uint32_t branch_split,
                                 bool compute_lm_head, bool last_only, q4_lm_mode lm_mode,
                                 double *t_ple_ms_out)
 {
+    const char *err = q4e_batch_error(e, pos0, B, n_rep, commit_all, compute_lm_head && !last_only, lm_mode);
+    if (err) {
+        fprintf(stderr, "[qwen4] refused %u tokens at position %u: %s\n", B, pos0, err);
+        return false;
+    }
+
     /* 0. Ensure lazy KV pages exist for [pos0 .. pos0 + B - 1] (and extend shifted M-RoPE if needed) */
     q4e_ensure_kv_pages(e, pos0 + B);
     if (e->mrope_dirty && pos0 + B > e->mrope_dirty_end) {
@@ -661,7 +680,7 @@ void q4e_forward_trunk_batch(qwen4_engine *e,
 
     if (!compute_lm_head) {
         hsa_rt_sync(&e->hsa);
-        return;
+        return true;
     }
 
     /* 3. Final Output HC Mixer (note: buf_res_hc holds h_nextn BEFORE final mixer) */
@@ -716,7 +735,7 @@ void q4e_forward_trunk_batch(qwen4_engine *e,
                 hsa_rt_dispatch(&e->hsa, e->K.lm_head_q1f_top, n_wg * 256u, 1, 1, 256, 1, 1, 0, &at, sizeof(at), true);
             }
             struct __attribute__((packed)) { void *v; void *id; void *ci; void *hc; uint32_t M; uint32_t B; uint32_t tc; } as = {
-                pv, pid, e->buf_cand_ids, e->buf_hist_cnt, M, B_lm, 96u
+                pv, pid, e->buf_cand_ids, e->buf_hist_cnt, M, B_lm, Q4_SCREEN_CANDS
             };
             hsa_rt_dispatch(&e->hsa, e->K.lm_select_top_pairs, 256u, B_lm, 1, 256, 1, 1, 0, &as, sizeof(as), true);
         } else {
@@ -772,6 +791,7 @@ void q4e_forward_trunk_batch(qwen4_engine *e,
             memcpy(e->buf_h_nextn, e->buf_res_hc, (size_t)B * 8192u * sizeof(float));
         }
     }
+    return true;
 }
 
 /* Fix indexer_update_and_q WG count bug noted above: let's make sure we always launch 5 WGs */

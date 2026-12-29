@@ -78,6 +78,7 @@ typedef struct __attribute__((packed)) { uint16_t d; int8_t qs[32]; } ggml_block
 typedef struct __attribute__((packed)) { uint16_t d; uint16_t dmin; uint8_t scales[K_SCALE_SIZE]; uint8_t qs[QK_K/2]; } ggml_block_q4_K;
 typedef struct __attribute__((packed)) { uint16_t d; uint16_t dmin; uint8_t scales[K_SCALE_SIZE]; uint8_t qh[QK_K/8]; uint8_t qs[QK_K/2]; } ggml_block_q5_K;
 typedef struct __attribute__((packed)) { uint8_t ql[QK_K/2]; uint8_t qh[QK_K/4]; int8_t scales[QK_K/16]; uint16_t d; } ggml_block_q6_K;
+typedef struct __attribute__((packed)) { uint16_t d; uint8_t qs[16]; } ggml_block_iq4_nl;
 typedef struct __attribute__((packed)) { uint16_t d; uint16_t scales_h; uint8_t scales_l[QK_K/64]; uint8_t qs[QK_K/2]; } ggml_block_iq4_xs;
 typedef struct __attribute__((packed)) { uint16_t d; uint8_t qs[QK_K/4]; uint8_t qh[QK_K/32]; uint8_t signs[QK_K/8]; uint8_t scales[QK_K/64]; } ggml_block_iq3_s;
 typedef struct __attribute__((packed)) { uint16_t d; uint8_t qs[3*QK_K/8]; } ggml_block_iq3_xxs;
@@ -181,6 +182,17 @@ static void dequant_row(uint32_t ggml_type, const void *src, float *dst, int64_t
                     y[l + 96] = d * sc[is + 6] * q4;
                 }
                 y += 128; ql += 64; qh += 32; sc += 8;
+            }
+        }
+        return;
+    }
+    case 20: { /* IQ4_NL */
+        const ggml_block_iq4_nl *x = (const ggml_block_iq4_nl *)src;
+        for (int64_t i = 0; i < k / 32; i++) {
+            float d = fp16_to_fp32(x[i].d);
+            for (int j = 0; j < 16; j++) {
+                dst[i*32 + j]      = d * kvalues_iq4nl[x[i].qs[j] & 0xf];
+                dst[i*32 + j + 16] = d * kvalues_iq4nl[x[i].qs[j] >>  4];
             }
         }
         return;
@@ -747,6 +759,7 @@ static size_t ggml_type_blk_size(uint32_t t, size_t *bs) {
         case 17: *bs = 256; return 74;
         case 18: *bs = 256; return 98;
         case 19: *bs = 256; return 50;
+        case 20: *bs = 32;  return 18;
         case 21: *bs = 256; return 110;
         case 22: *bs = 256; return 82;
         case 23: *bs = 256; return 136;
@@ -846,11 +859,16 @@ static uint32_t pick_target_type(const gguf_tensor *t, int fast_v2) {
         return Q4F_T_Q8F;
     }
     /* v5-q4 / v5-100 / v5-100x (mode==7|8, ZERO-Q3F fast resident pack): lossless Q8F (41 dB) for routers/ba/idx/KV/output_hc,
-     * crisp Q4F (19.4 dB, no Q3F) for all other dense + shexp + PLE + Q5_K output */
-    if (fast_v2 == 7 || fast_v2 == 8) {
+     * crisp Q4F (19.4 dB, no Q3F) for all other dense + shexp + PLE + Q5_K output.
+     * hc_attn_up and hc_ffn_up are Q8F too: in 4 bits these 84 MB more than triple the KL divergence from llama.cpp
+     * on the same GGUF (0.246 instead of 0.067). */
+    if (fast_v2 == 7 || fast_v2 == 8 || fast_v2 == 9) {
+        /* v5-100-hq (mode==9): Q8F for all dense weights but the largest, attn_qkv_gate */
+        if (fast_v2 == 9 && !strstr(n, "attn_qkv_gate")) return Q4F_T_Q8F;
         if (strstr(n, "ffn_gate_inp.weight") || strstr(n, "ssm_beta_alpha") ||
             strstr(n, "indexer.q_proj") || strstr(n, "indexer.k_proj") ||
             strstr(n, "attn_k.weight") || strstr(n, "attn_v.weight") ||
+            strstr(n, "hc_attn_up.weight") || strstr(n, "hc_ffn_up.weight") ||
             strcmp(n, "output_hc_down.weight") == 0 || strcmp(n, "output_hc_up.weight") == 0) {
             return Q4F_T_Q8F;
         }
@@ -904,7 +922,7 @@ static double now_s(void) {
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <shard1.gguf> <ngram.gguf> <output.q4f> [--v2|--v3|--v4|--v4b|--v5|--v5-res|--v5-100]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <shard1.gguf> <ngram.gguf> <output.q4f> [--v2|--v3|--v4|--v4b|--v5|--v5-res|--v5-100|--v5-100-hq]\n", argv[0]);
         return 1;
     }
     const char *p_s1 = argv[1];
@@ -919,9 +937,11 @@ int main(int argc, char **argv) {
     else if (argc >= 5 && strcmp(argv[4], "--v5-res") == 0) fast_v2 = 6;
     else if (argc >= 5 && strcmp(argv[4], "--v5-100") == 0) fast_v2 = 7;
     else if (argc >= 5 && strcmp(argv[4], "--v5-100x") == 0) fast_v2 = 8;
+    else if (argc >= 5 && strcmp(argv[4], "--v5-100-hq") == 0) fast_v2 = 9;
     printf("Packing mode: %s\n",
+           fast_v2 == 9 ? "v5-100-hq (Q8F for all dense weights but attn_qkv_gate in Q4F + 100% static exact IQ MoE, no blk40)" :
            fast_v2 == 8 ? "v5-100x (ZERO-Q3F dense + exact edge L0..3/36..39 IQ MoE + zero-LUT Q2LM mid L4..35 MoE, no blk40)" :
-           fast_v2 == 7 ? "v5-100 (ZERO-Q3F: Q8F rtr/ba/idx/KV/out_hc + Q4F ALL other dense/HC/shexp/PLE + 100% static exact IQ MoE, no blk40)" :
+           fast_v2 == 7 ? "v5-100 (ZERO-Q3F: Q8F rtr/ba/idx/KV/out_hc/hc_up + Q4F ALL other dense/HC/shexp/PLE + 100% static exact IQ MoE, no blk40)" :
            fast_v2 == 6 ? "v5-res (Q8F sensitive + Q4F mid dense + Q6_K output + Hybrid Static + 12-Layer IQ3_S LRU Slabs, no blk40)" :
            fast_v2 == 5 ? "v5 (UD-IQ4_XS lossless Q8F dense + Q6_K output + expert-major IQ4_XS/Q4_K MoE slabs, no blk40)" :
            fast_v2 == 4 ? "v4b (Q3F_v2 mid dense + Q4F ALL hc_*/edge/KV/blk40 + Q2LM fast MoE + unified Q1F 248K/65K)" :
@@ -1117,7 +1137,7 @@ int main(int argc, char **argv) {
     for (uint64_t i = 0; i < nt1; i++) {
         if (strcmp(gt[i].name, "token_embd.weight") == 0) continue;
         if (strcmp(gt[i].name, "output.weight") == 0) output_gt_idx = (int)i;
-        if (fast_v2 == 7 || fast_v2 == 8) {
+        if (fast_v2 >= 7) {
             if (strncmp(gt[i].name, "blk.40.", 7) == 0) continue;
         }
         if (fast_v2 == 6) {
@@ -1161,7 +1181,7 @@ int main(int argc, char **argv) {
     }
     assert(output_gt_idx >= 0);
 
-    if (fast_v2 == 6 || fast_v2 == 7 || fast_v2 == 8) {
+    if (fast_v2 >= 6) {
         /* v5-res / v5-100: derived output.q1f (79.5 MB Stage-1 screener) + optional IQ3_S LRU slabs */
         hdr.draft_vocab_size = 65536;
         {

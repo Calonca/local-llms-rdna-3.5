@@ -2,6 +2,7 @@
  * lookup, token embedding dequantization, and AVX2/OpenMP Stage-2 LM head scoring. */
 
 #include "qwen4_engine_internal.h"
+#include "iq_tables.h"
 #ifdef __AVX2__
 #include <immintrin.h>
 #endif
@@ -181,6 +182,33 @@ static void cpu_score_q6k_cands(const uint8_t *w_q6k, const float *x_batch,
             uint16_t d16; memcpy(&d16, blk + 208, 2);
             float d = fp16_to_f32_cpu(d16);
             const float *xp = xt + bi * 256;
+#ifdef __AVX2__
+            const __m256i m4 = _mm256_set1_epi8(0x0F), m2 = _mm256_set1_epi8(0x30), off = _mm256_set1_epi8(32);
+            __m256 acc = _mm256_setzero_ps();
+            for (int n = 0; n < 2; n++) {
+                __m256i l0 = _mm256_loadu_si256((const __m256i *)ql), l1 = _mm256_loadu_si256((const __m256i *)(ql + 32));
+                __m256i h  = _mm256_loadu_si256((const __m256i *)qh);
+                __m256i q[4] = { /* 32 weights each: 4 low bits from ql, 2 high bits from qh */
+                    _mm256_or_si256(_mm256_and_si256(l0, m4), _mm256_and_si256(_mm256_slli_epi16(h, 4), m2)),
+                    _mm256_or_si256(_mm256_and_si256(l1, m4), _mm256_and_si256(_mm256_slli_epi16(h, 2), m2)),
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l0, 4), m4), _mm256_and_si256(h, m2)),
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l1, 4), m4), _mm256_and_si256(_mm256_srli_epi16(h, 2), m2)),
+                };
+                for (int g = 0; g < 4; g++) {
+                    __m256i w = _mm256_sub_epi8(q[g], off);
+                    __m128i half[2] = { _mm256_castsi256_si128(w), _mm256_extracti128_si256(w, 1) };
+                    for (int k = 0; k < 2; k++, xp += 16) {
+                        __m256 s = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(half[k])), _mm256_loadu_ps(xp));
+                        s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(half[k], 8))), _mm256_loadu_ps(xp + 8), s);
+                        acc = _mm256_fmadd_ps(_mm256_set1_ps((float)sc[g * 2 + k]), s, acc);
+                    }
+                }
+                ql += 64; qh += 32; sc += 8;
+            }
+            __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+            s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            sum += d * _mm_cvtss_f32(_mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1)));
+#else
             for (int n = 0; n < 256; n += 128) {
                 float acc = 0.0f;
                 for (int l = 0; l < 32; l++) {
@@ -197,23 +225,29 @@ static void cpu_score_q6k_cands(const uint8_t *w_q6k, const float *x_batch,
                 sum += d * acc;
                 ql += 64; qh += 32; sc += 8; xp += 128;
             }
+#endif
         }
         out_exact[(size_t)t * Q4_MAX_CANDS + ci] = sum;
     }
 }
 
-/* Minimal GGUF tensor type query (so token_embd.weight works for BF16, Q5_K, Q6_K, Q8_0, F32) */
-uint32_t q4e_gguf_find_tensor_type(const uint8_t *m, size_t sz, const char *target_name) {
-    if (!m || sz < 24u || memcmp(m, "GGUF", 4) != 0) return 30u; /* default BF16 */
-    size_t pos = 4u;
-    uint32_t ver = 0; memcpy(&ver, m + pos, 4); pos += 4u;
-    uint64_t nt = 0, nkv = 0;
+/* Find a tensor in a GGUF file: its ggml type, and where its data starts in the file */
+bool q4e_gguf_find_tensor(const uint8_t *m, size_t sz, const char *target_name, uint32_t *type, uint64_t *file_off) {
+    if (!m || sz < 24u || memcmp(m, "GGUF", 4) != 0) return false;
+    size_t pos = 8u;
+    uint64_t nt = 0, nkv = 0, rel = 0, align = 32;
+    bool found = false;
     memcpy(&nt,  m + pos, 8); pos += 8u;
     memcpy(&nkv, m + pos, 8); pos += 8u;
     for (uint64_t k = 0; k < nkv && pos + 12u <= sz; k++) {
-        uint64_t sl = 0; memcpy(&sl, m + pos, 8); pos += 8u + (size_t)sl;
-        if (pos + 4u > sz) return 30u;
+        uint64_t sl = 0; memcpy(&sl, m + pos, 8); pos += 8u;
+        const char *key = (const char *)(m + pos); pos += (size_t)sl;
+        if (pos + 12u > sz) return false;
         uint32_t vt = 0; memcpy(&vt, m + pos, 4); pos += 4u;
+        if (sl == 17u && memcmp(key, "general.alignment", 17) == 0 && vt == 4u) {
+            uint32_t v = 0; memcpy(&v, m + pos, 4);
+            if (v > 0u) align = v;
+        }
         /* Skip KV value */
         static const uint8_t ssz[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
         if (vt == 8u) { /* string */
@@ -228,23 +262,28 @@ uint32_t q4e_gguf_find_tensor_type(const uint8_t *m, size_t sz, const char *targ
                 }
             } else if (at < 13u) {
                 pos += (size_t)al * ssz[at];
-            } else return 30u;
+            } else return false;
         } else if (vt < 13u) {
             pos += ssz[vt];
-        } else return 30u;
+        } else return false;
     }
-    for (uint64_t i = 0; i < nt && pos + 16u <= sz; i++) {
+    for (uint64_t i = 0; i < nt; i++) {
+        if (pos + 24u > sz) return false;
         uint64_t sl = 0; memcpy(&sl, m + pos, 8); pos += 8u;
         const char *nm = (const char *)(m + pos); pos += (size_t)sl;
+        if (pos + 16u > sz) return false;
         uint32_t nd = 0; memcpy(&nd, m + pos, 4); pos += 4u;
         pos += (size_t)nd * 8u;
-        uint32_t gtype = 30u; memcpy(&gtype, m + pos, 4); pos += 4u;
-        pos += 8u; /* offset */
+        if (pos + 12u > sz) return false;
         if (sl == strlen(target_name) && memcmp(nm, target_name, (size_t)sl) == 0) {
-            return gtype;
+            memcpy(type, m + pos, 4);
+            memcpy(&rel, m + pos + 4u, 8);
+            found = true;
         }
+        pos += 12u;
     }
-    return 30u;
+    *file_off = (pos + align - 1u) / align * align + rel;
+    return found;
 }
 
 void q4e_dequant_tok_embd_row(const qwen4_engine *e, int32_t id, float *dst2048) {
@@ -318,7 +357,20 @@ void q4e_dequant_tok_embd_row(const qwen4_engine *e, int32_t id, float *dst2048)
         }
         return;
     }
-    default: { /* F32 */
+    case 20u: { /* IQ4_NL (64 x 18 B = 1152 B/row) */
+        const uint8_t *rp = raw + (size_t)id * (64u * 18u);
+        for (int bi = 0; bi < 64; bi++) {
+            const uint8_t *blk = rp + bi * 18;
+            uint16_t d16; memcpy(&d16, blk, 2);
+            float d = fp16_to_f32_cpu(d16);
+            for (int l = 0; l < 16; l++) {
+                dst2048[bi * 32 + l]      = d * (float)kvalues_iq4nl[blk[2 + l] & 0xFu];
+                dst2048[bi * 32 + l + 16] = d * (float)kvalues_iq4nl[blk[2 + l] >>   4];
+            }
+        }
+        return;
+    }
+    default: { /* F32 (qwen4_create refuses other types) */
         memcpy(dst2048, raw + (size_t)id * 2048u * 4u, 2048u * 4u);
         return;
     }

@@ -18,6 +18,10 @@ int32_t qwen4_prefill_and_sample_first(qwen4_engine *e,
                 start_pos, n_tokens, e->max_ctx);
         return -1;
     }
+    if (lm_mode != e->lm_mode) {
+        fprintf(stderr, "[qwen4] FATAL: the engine was created for lm_mode %d, not %d\n", (int)e->lm_mode, (int)lm_mode);
+        return -1;
+    }
 
     memcpy(e->hist_tokens + start_pos, seq_tokens + start_pos, (size_t)(n_tokens - start_pos) * sizeof(int32_t));
 
@@ -81,9 +85,10 @@ int32_t qwen4_prefill_and_sample_first(qwen4_engine *e,
         e->pf_cb_base  = pos - start_pos;
         e->pf_cb_total = pf_total;
         e->pf_cb_t0    = t0;
-        q4e_forward_trunk_batch(e, seq_tokens, pos, chunk, e->pending_rep, 1u,
-                            e->pending_rep_idx, 0u, 0u,
-                            is_last, true, lm_mode, stats ? &stats->t_ple_ms : NULL);
+        bool ok = q4e_forward_trunk_batch(e, seq_tokens, pos, chunk, e->pending_rep, 1u,
+                                          e->pending_rep_idx, 0u, 0u,
+                                          is_last, true, lm_mode, stats ? &stats->t_ple_ms : NULL);
+        if (!ok) { e->pf_cb_total = 0u; return -1; }
         e->pf_cb_total = 0u;
         e->pending_rep = 0;
         e->pending_rep_idx = 0;
@@ -158,6 +163,11 @@ int qwen4_generate(qwen4_engine *e,
         fprintf(stderr, "[qwen4] FATAL: generate cur_len=%u >= max_ctx=%u\n", cur_len, e->max_ctx);
         return 0;
     }
+    if (lm_mode != e->lm_mode) { /* the drafter's scores go to the same buffer */
+        fprintf(stderr, "[qwen4] FATAL: the engine was created for lm_mode %d, not %d\n", (int)e->lm_mode, (int)lm_mode);
+        return 0;
+    }
+    if (first_tok < 0 || (uint32_t)first_tok >= e->hdr.n_vocab) return 0; /* the prefill failed */
 
     uint32_t gen_start = cur_len;
     int emitted = 0;
@@ -208,9 +218,9 @@ int qwen4_generate(qwen4_engine *e,
             seq_tokens[cur_len] = cur_tok;
             e->hist_tokens[cur_len] = cur_tok;
             double tv0 = q4e_now_s();
-            q4e_forward_trunk_batch(e, seq_tokens, cur_len, 1u, e->pending_rep, 1u,
-                                e->pending_rep_idx, 0u, 0u,
-                                true, false, lm_mode, stats ? &stats->t_ple_ms : NULL);
+            if (!q4e_forward_trunk_batch(e, seq_tokens, cur_len, 1u, e->pending_rep, 1u,
+                                         e->pending_rep_idx, 0u, 0u,
+                                         true, false, lm_mode, stats ? &stats->t_ple_ms : NULL)) break;
             if (stats) { stats->t_verify_ms += (q4e_now_s() - tv0) * 1e3; stats->n_verify_steps++; }
             e->pending_rep = 0;
             e->pending_rep_idx = 0;
@@ -375,34 +385,14 @@ int qwen4_generate(qwen4_engine *e,
                 float p_step = p_top;
                 float p2_val = p_sec;
                 if (use_spec_sample && nk > 0u) {
-                    uint32_t kn = nk;
-                    if (scfg->top_k > 0 && (uint32_t)scfg->top_k < kn) kn = (uint32_t)scfg->top_k;
-                    float inv_t = 1.0f / scfg->temp, sum = 0.0f;
-                    float probs[DF2_TOP_K];
-                    for (uint32_t j = 0; j < kn; j++) {
-                        probs[j] = expf((top_sc[j] - max_sc) * inv_t);
-                        sum += probs[j];
-                    }
-                    float inv_s = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
-                    float top_p = (scfg->top_p > 0.0f && scfg->top_p < 1.0f) ? scfg->top_p : 1.0f;
-                    float cum = 0.0f;
-                    uint32_t cut = kn;
-                    for (uint32_t j = 0; j < kn; j++) {
-                        probs[j] *= inv_s;
-                        cum += probs[j];
-                        if (cum >= top_p) { cut = j + 1u; break; }
-                    }
-                    float inv_c = (cum > 0.0f) ? (1.0f / cum) : 1.0f;
+                    cand_pair cp[DF2_TOP_K];
+                    for (uint32_t j = 0; j < nk; j++) cp[j] = (cand_pair){ top_ids[j], top_sc[j] };
                     cand_dist dd;
-                    dd.n = (int)cut;
-                    for (uint32_t j = 0; j < cut; j++) {
-                        dd.id[j] = top_ids[j];
-                        dd.p[j]  = probs[j] * inv_c;
-                    }
+                    q4e_truncate_dist(cp, (int)nk, scfg, &dd);
                     d = q4e_sample_from_dist(&dd, &scfg->rng_state);
                     draft_dists[k] = dd;
                     d2 = d; p2_val = 0.0f;
-                    for (uint32_t j = 0; j < cut; j++) {
+                    for (int j = 0; j < dd.n; j++) {
                         if (dd.id[j] == d) {
                             if (dd.p[j] < p_step) p_step = dd.p[j];
                         } else if (dd.p[j] > p2_val) {
@@ -540,17 +530,10 @@ int qwen4_generate(qwen4_engine *e,
                             if (p_top < 0.28f) break;
                             int32_t da = (nk > 0u) ? top_ids[0] : 0;
                             if (use_spec_sample && nk > 0u) {
-                                uint32_t kn = nk;
-                                if (scfg->top_k > 0 && (uint32_t)scfg->top_k < kn) kn = (uint32_t)scfg->top_k;
-                                float inv_t = 1.0f / scfg->temp, sum = 0.0f, probs[DF2_TOP_K];
-                                for (uint32_t j = 0; j < kn; j++) { probs[j] = expf((top_sc[j] - max_sc) * inv_t); sum += probs[j]; }
-                                float inv_s = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
-                                float top_p = (scfg->top_p > 0.0f && scfg->top_p < 1.0f) ? scfg->top_p : 1.0f;
-                                float cum = 0.0f; uint32_t cut = kn;
-                                for (uint32_t j = 0; j < kn; j++) { probs[j] *= inv_s; cum += probs[j]; if (cum >= top_p) { cut = j + 1u; break; } }
-                                float inv_c = (cum > 0.0f) ? (1.0f / cum) : 1.0f;
-                                cand_dist dd; dd.n = (int)cut;
-                                for (uint32_t j = 0; j < cut; j++) { dd.id[j] = top_ids[j]; dd.p[j] = probs[j] * inv_c; }
+                                cand_pair cp[DF2_TOP_K];
+                                for (uint32_t j = 0; j < nk; j++) cp[j] = (cand_pair){ top_ids[j], top_sc[j] };
+                                cand_dist dd;
+                                q4e_truncate_dist(cp, (int)nk, scfg, &dd);
                                 da = q4e_sample_from_dist(&dd, &scfg->rng_state);
                                 alt_dists[a] = dd;
                             } else if (nk > 0u) {
@@ -629,10 +612,11 @@ int qwen4_generate(qwen4_engine *e,
         uint32_t B = (uint32_t)(1 + K1 + K2);
         if (e->dflash) { e->df_tap_t0 = 0u; e->df_tap_n = B; }
         double tv0 = q4e_now_s();
-        q4e_forward_trunk_batch(e, seq_tokens, cur_len, B, e->pending_rep, 0u,
-                            e->pending_rep_idx, k_split, branch_split,
-                            true, false, lm_mode, stats ? &stats->t_ple_ms : NULL);
+        bool ok = q4e_forward_trunk_batch(e, seq_tokens, cur_len, B, e->pending_rep, 0u,
+                                          e->pending_rep_idx, k_split, branch_split,
+                                          true, false, lm_mode, stats ? &stats->t_ple_ms : NULL);
         e->df_tap_n = 0u;
+        if (!ok) break;
         if (stats) { stats->t_verify_ms += (q4e_now_s() - tv0) * 1e3; stats->n_verify_steps++; }
 
         /* 3. Exact Verification (Leviathan/Chen Lossless Spec Sampling for temp>0; Exact Greedy/Tree for temp==0) */

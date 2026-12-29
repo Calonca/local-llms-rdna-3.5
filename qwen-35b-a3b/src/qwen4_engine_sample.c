@@ -3,10 +3,29 @@
 
 #include "qwen4_engine_internal.h"
 
-typedef struct { int32_t id; float val; } cand_pair;
 static int cmp_cand_desc(const void *a, const void *b) {
     float va = ((const cand_pair *)a)->val, vb = ((const cand_pair *)b)->val;
     return (va < vb) ? 1 : (va > vb ? -1 : 0);
+}
+
+/* Sorted scores (best first) -> chances: temperature, then top_k, top_p and min_p, in this order.
+ * The target and the drafter both use this, so that their chances can be compared. */
+void q4e_truncate_dist(const cand_pair *cp, int n, const q4_sampler_cfg *scfg, cand_dist *out) {
+    int k = (scfg->top_k > 0) ? scfg->top_k : 20;
+    if (k > 64) k = 64;
+    if (k > n) k = n;
+    out->n = 0;
+    if (k <= 0) return;
+    float maxv = cp[0].val, inv_t = 1.0f / scfg->temp, sum = 0.0f;
+    float probs[64];
+    for (int i = 0; i < k; i++) { probs[i] = expf((cp[i].val - maxv) * inv_t); sum += probs[i]; }
+    float top_p = (scfg->top_p > 0.0f && scfg->top_p < 1.0f) ? scfg->top_p : 1.0f;
+    float min_p = scfg->min_p * probs[0]; /* min_p is relative to the best token */
+    float cum = 0.0f;
+    int cut = 0;
+    while (cut < k && (cut == 0 || (cum < top_p * sum && probs[cut] >= min_p))) cum += probs[cut++];
+    for (int i = 0; i < cut; i++) { out->id[i] = cp[i].id; out->p[i] = probs[i] / cum; }
+    out->n = cut;
 }
 
 static inline void dry_scan_span(penalty_ht *ht, const int32_t *seq, uint32_t cur_total,
@@ -134,20 +153,7 @@ void q4e_build_cand_dist(const uint32_t *cids, const float *cexa, uint32_t n_can
     }
     qsort(cp, n_cands, sizeof(cand_pair), cmp_cand_desc);
 
-    int k = (scfg->top_k > 0) ? scfg->top_k : 20;
-    if (k > 64) k = 64;
-    if ((uint32_t)k > n_cands) k = (int)n_cands;
-
-    float maxv = cp[0].val, inv_t = 1.0f / scfg->temp, sum = 0.0f;
-    float probs[64];
-    for (int i = 0; i < k; i++) { probs[i] = expf((cp[i].val - maxv) * inv_t); sum += probs[i]; }
-    float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
-    float top_p = (scfg->top_p > 0.0f && scfg->top_p < 1.0f) ? scfg->top_p : 1.0f;
-    float cum = 0.0f; int cut = k;
-    for (int i = 0; i < k; i++) { probs[i] *= inv_sum; cum += probs[i]; if (cum >= top_p) { cut = i + 1; break; } }
-    float inv_cum = (cum > 0.0f) ? (1.0f / cum) : 1.0f;
-    for (int i = 0; i < cut; i++) { out->id[i] = cp[i].id; out->p[i] = probs[i] * inv_cum; }
-    out->n = cut;
+    q4e_truncate_dist(cp, (int)n_cands, scfg, out);
 }
 
 void q4e_build_token_dist(const qwen4_engine *e, uint32_t t_idx, q4_lm_mode lm_mode,
@@ -182,16 +188,7 @@ void q4e_build_token_dist(const qwen4_engine *e, uint32_t t_idx, q4_lm_mode lm_m
             }
         }
         qsort(top, (size_t)k, sizeof(cand_pair), cmp_cand_desc);
-        float maxv = top[0].val, inv_t = 1.0f / scfg->temp, sum = 0.0f;
-        float probs[64];
-        for (int i = 0; i < k; i++) { probs[i] = expf((top[i].val - maxv) * inv_t); sum += probs[i]; }
-        float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
-        float top_p = (scfg->top_p > 0.0f && scfg->top_p < 1.0f) ? scfg->top_p : 1.0f;
-        float cum = 0.0f; int cut = k;
-        for (int i = 0; i < k; i++) { probs[i] *= inv_sum; cum += probs[i]; if (cum >= top_p) { cut = i + 1; break; } }
-        float inv_cum = (cum > 0.0f) ? (1.0f / cum) : 1.0f;
-        for (int i = 0; i < cut; i++) { out->id[i] = top[i].id; out->p[i] = probs[i] * inv_cum; }
-        out->n = cut;
+        q4e_truncate_dist(top, k, scfg, out);
         return;
     }
 

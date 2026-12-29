@@ -355,7 +355,12 @@ static void read_exact(int fd, void *dst, size_t nbytes, off_t off) {
 
 qwen4_engine *qwen4_create(const qwen4_cfg *cfg) {
     double t0 = q4e_now_s();
+    if (cfg->lm_mode < Q4_LM_EXACT_FULL || cfg->lm_mode > Q4_LM_2STAGE_Q2F) {
+        fprintf(stderr, "[qwen4] FATAL: lm_mode %d does not exist\n", cfg->lm_mode);
+        return NULL;
+    }
     qwen4_engine *e = calloc(1, sizeof(qwen4_engine));
+    e->lm_mode = (q4_lm_mode)cfg->lm_mode;
     e->max_ctx = cfg->max_ctx ? cfg->max_ctx : 131072;
     const char *ev_kvp = getenv("Q4_KV_PAGED");
     e->kv_paged = (ev_kvp && atoi(ev_kvp) == 0) ? 0u : 1u;
@@ -567,6 +572,11 @@ qwen4_engine *qwen4_create(const qwen4_cfg *cfg) {
         if (strcmp(descs[i].name, "output.weight") == 0) {
             output_q5k_file_off = e->hdr.data_offset + descs[i].offset;
             e->output_is_q6k = (descs[i].type == Q4F_T_Q6_K) ? 1u : 0u;
+            if (cfg->lm_mode == Q4_LM_EXACT_FULL && e->output_is_q6k) {
+                fprintf(stderr, "[qwen4] FATAL: lm_mode 0 needs an output layer in Q5_K, this file has Q6_K\n");
+                qwen4_destroy(e);
+                return NULL;
+            }
             if (cfg->lm_mode != Q4_LM_EXACT_FULL || e->output_is_q6k) { t_slab[i] = -2; continue; }
         }
         if (strcmp(descs[i].name, "output.q2f") == 0 && cfg->lm_mode != Q4_LM_2STAGE_Q2F) {
@@ -695,14 +705,29 @@ qwen4_engine *qwen4_create(const qwen4_cfg *cfg) {
     e->output_q5k_mmap = e->q4f_map + output_q5k_file_off;
     free(descs); free(t_slab); free(slab_off);
 
-    /* mmap shard 1 for fast CPU token_embd lookup (BF16 / Q5_K / Q6_K / Q8_0 / F32, no GPU RAM) */
+    /* mmap shard 1 for fast CPU token_embd lookup (BF16 / Q5_K / Q6_K / Q8_0 / IQ4_NL / F32, no GPU RAM) */
     e->s1_fd = open(cfg->shard1_gguf_path, O_RDONLY);
-    struct stat st1; fstat(e->s1_fd, &st1);
+    struct stat st1;
+    if (e->s1_fd < 0 || fstat(e->s1_fd, &st1) != 0) { perror(cfg->shard1_gguf_path); qwen4_destroy(e); return NULL; }
     e->s1_sz = (size_t)st1.st_size;
     e->s1_map = mmap(NULL, e->s1_sz, PROT_READ, MAP_PRIVATE, e->s1_fd, 0);
     madvise((void *)e->s1_map, e->s1_sz, MADV_RANDOM);
-    e->tok_embd_ggml_type = q4e_gguf_find_tensor_type(e->s1_map, e->s1_sz, "token_embd.weight");
-    e->tok_embd_raw       = e->s1_map + e->hdr.token_embd_gguf_off;
+    if (e->s1_map == MAP_FAILED) { perror("mmap shard 1"); e->s1_map = NULL; qwen4_destroy(e); return NULL; }
+    uint64_t embd_off = 0;
+    if (!q4e_gguf_find_tensor(e->s1_map, e->s1_sz, "token_embd.weight", &e->tok_embd_ggml_type, &embd_off) ||
+        embd_off != e->hdr.token_embd_gguf_off) {
+        fprintf(stderr, "[qwen4] FATAL: %s is not the GGUF file that %s was packed from\n", cfg->shard1_gguf_path, cfg->q4f_path);
+        qwen4_destroy(e);
+        return NULL;
+    }
+    switch (e->tok_embd_ggml_type) {
+    case 0u: case 8u: case 13u: case 14u: case 20u: case 30u: break;
+    default:
+        fprintf(stderr, "[qwen4] FATAL: token_embd.weight has ggml type %u, which has no decoder\n", e->tok_embd_ggml_type);
+        qwen4_destroy(e);
+        return NULL;
+    }
+    e->tok_embd_raw = e->s1_map + embd_off;
 
     /* Load tokenizer & PLE n-gram cache */
     e->tok = q4_tok_load_gguf(cfg->shard1_gguf_path);
