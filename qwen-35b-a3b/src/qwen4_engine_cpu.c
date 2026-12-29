@@ -52,8 +52,8 @@ size_t q4e_read_mem_available_bytes(void) {
     return kb * 1024ULL;
 }
 
-/* Exact CPU AVX2 + Flattened-OpenMP Stage-2 Q5_K dot product over B*nc mmap'd candidate rows (~0.04 ms) */
-static void cpu_score_q5k_cands(const uint8_t *w_q5k, const float *x_batch,
+/* Exact CPU AVX2 + Flattened-OpenMP Stage-2 Q5_K dot product over B*nc candidate rows */
+static void cpu_score_q5k_cands(output_rows *rows, const float *x_batch,
                                 const uint32_t *cand_ids, const uint32_t *hist_cnt,
                                 float *out_exact, uint32_t B)
 {
@@ -68,6 +68,11 @@ static void cpu_score_q5k_cands(const uint8_t *w_q5k, const float *x_batch,
     }
     offs[B] = tot;
     if (tot == 0u) return;
+    static uint32_t       ids[Q4_MAX_BATCH * Q4_MAX_CANDS];
+    static const uint8_t *ptrs[Q4_MAX_BATCH * Q4_MAX_CANDS];
+    for (uint32_t t = 0; t < B; t++)
+        memcpy(ids + offs[t], cand_ids + (size_t)t * Q4_MAX_CANDS, (size_t)(offs[t + 1u] - offs[t]) * 4u);
+    output_rows_get(rows, ids, ptrs, tot);
 
     #pragma omp parallel for schedule(static) num_threads(6) if(tot >= 24)
     for (uint32_t idx = 0; idx < tot; idx++) {
@@ -75,8 +80,7 @@ static void cpu_score_q5k_cands(const uint8_t *w_q5k, const float *x_batch,
         while (t + 1u < B && idx >= offs[t + 1u]) t++;
         uint32_t ci  = idx - offs[t];
         const float    *xt  = x_batch   + (size_t)t * 2048u;
-        uint32_t        row = cand_ids[(size_t)t * Q4_MAX_CANDS + ci];
-        const uint8_t  *rp  = w_q5k + (size_t)row * (8u * 176u);
+        const uint8_t  *rp  = ptrs[idx];
         float sum = 0.0f;
 #ifdef __AVX2__
         const __m256i m_lo = _mm256_set1_epi32(0x0F);
@@ -148,8 +152,8 @@ static void cpu_score_q5k_cands(const uint8_t *w_q5k, const float *x_batch,
     }
 }
 
-/* Exact CPU Flattened-OpenMP Stage-2 Q6_K dot product over B*nc mmap'd candidate rows */
-static void cpu_score_q6k_cands(const uint8_t *w_q6k, const float *x_batch,
+/* Exact CPU Flattened-OpenMP Stage-2 Q6_K dot product over B*nc candidate rows */
+static void cpu_score_q6k_cands(output_rows *rows, const float *x_batch,
                                 const uint32_t *cand_ids, const uint32_t *hist_cnt,
                                 float *out_exact, uint32_t B)
 {
@@ -164,6 +168,11 @@ static void cpu_score_q6k_cands(const uint8_t *w_q6k, const float *x_batch,
     }
     offs[B] = tot;
     if (tot == 0u) return;
+    static uint32_t       ids[Q4_MAX_BATCH * Q4_MAX_CANDS];
+    static const uint8_t *ptrs[Q4_MAX_BATCH * Q4_MAX_CANDS];
+    for (uint32_t t = 0; t < B; t++)
+        memcpy(ids + offs[t], cand_ids + (size_t)t * Q4_MAX_CANDS, (size_t)(offs[t + 1u] - offs[t]) * 4u);
+    output_rows_get(rows, ids, ptrs, tot);
 
     #pragma omp parallel for schedule(static) num_threads(6) if(tot >= 24)
     for (uint32_t idx = 0; idx < tot; idx++) {
@@ -171,8 +180,7 @@ static void cpu_score_q6k_cands(const uint8_t *w_q6k, const float *x_batch,
         while (t + 1u < B && idx >= offs[t + 1u]) t++;
         uint32_t ci  = idx - offs[t];
         const float    *xt  = x_batch   + (size_t)t * 2048u;
-        uint32_t        row = cand_ids[(size_t)t * Q4_MAX_CANDS + ci];
-        const uint8_t  *rp  = w_q6k + (size_t)row * (8u * 210u);
+        const uint8_t  *rp  = ptrs[idx];
         float sum = 0.0f;
         for (int bi = 0; bi < 8; bi++) {
             const uint8_t *blk = rp + bi * 210;
@@ -379,8 +387,8 @@ void q4e_dequant_tok_embd_row(const qwen4_engine *e, int32_t id, float *dst2048)
 
 void q4e_cpu_score_lm_cands(const qwen4_engine *e, const float *x_batch, uint32_t B) {
     if (e->output_is_q6k) {
-        cpu_score_q6k_cands(e->output_q5k_mmap, x_batch, e->buf_cand_ids, e->buf_hist_cnt, e->buf_cand_exact, B);
+        cpu_score_q6k_cands(e->out_rows, x_batch, e->buf_cand_ids, e->buf_hist_cnt, e->buf_cand_exact, B);
     } else {
-        cpu_score_q5k_cands(e->output_q5k_mmap, x_batch, e->buf_cand_ids, e->buf_hist_cnt, e->buf_cand_exact, B);
+        cpu_score_q5k_cands(e->out_rows, x_batch, e->buf_cand_ids, e->buf_hist_cnt, e->buf_cand_exact, B);
     }
 }

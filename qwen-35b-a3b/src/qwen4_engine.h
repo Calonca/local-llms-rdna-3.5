@@ -76,6 +76,7 @@ typedef struct {
     const char *dflash_gguf_path; /* Optional Sagittarius-A DFlash2 drafter GGUF (NULL = native MTP) */
     uint32_t    max_ctx;   /* e.g., 16384 or 32768 */
     int         lm_mode;   /* q4_lm_mode */
+    int         output_rows_mb; /* memory for rows of the output table: 0 = none, -1 = the whole table (output_rows.h) */
 } qwen4_cfg;
 
 qwen4_engine *qwen4_create(const qwen4_cfg *cfg);

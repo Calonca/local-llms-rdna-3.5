@@ -58,6 +58,27 @@ int main(void) {
     q4e_truncate_dist(cp, 4, &s, &d);
     check(d.n == 2, "top_p counts after top_k");
 
+    /* Copies of the rows used last: more rows than there is space for, with repeats, in steps of the largest size */
+    enum { ROWS = 24000, LEN = 1680, N = 16 * 512 };
+    uint8_t *big = malloc((size_t)ROWS * LEN);
+    for (uint32_t i = 0; i < ROWS; i++) for (uint32_t j = 0; j < LEN; j += 4) memcpy(big + (size_t)i * LEN + j, &i, 4);
+    static uint32_t ids[N];
+    static const uint8_t *ptrs[N];
+    for (int keep = Q4E_ROWS_ALL; keep <= 1; keep++) {
+        output_rows *r = output_rows_create(big, LEN, ROWS, keep);
+        bool ok = r != NULL;
+        srand(1);
+        for (int k = 0; ok && k < 60; k++) {
+            uint32_t n = (k % 3) ? 700 : N;
+            for (uint32_t i = 0; i < n; i++) ids[i] = (uint32_t)rand() % ((k & 1) ? ROWS : 900);
+            output_rows_get(r, ids, ptrs, n);
+            for (uint32_t i = 0; i < n; i++) ok &= memcmp(ptrs[i], big + (size_t)ids[i] * LEN, LEN) == 0;
+        }
+        check(ok, keep < 0 ? "output rows, whole table kept" : keep ? "output rows, copies of the last ones" : "output rows, nothing kept");
+        output_rows_destroy(r);
+    }
+    free(big);
+
     free(e);
     puts(failed ? "FAILED" : "all correct");
     return failed;

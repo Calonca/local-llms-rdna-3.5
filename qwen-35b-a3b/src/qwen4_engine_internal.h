@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "qwen4_engine.h"
 #include "dflash2.h"
+#include "output_rows.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -229,6 +230,7 @@ struct qwen4_engine {
     const uint8_t *q4f_map;
     const uint8_t *output_q5k_mmap;
     uint8_t        output_is_q6k;
+    output_rows   *out_rows;
 
     /* Bounded GPU LRU Expert Cache (for v5 Q4F_T_MOE_SLAB / Q4F_T_MOE_SLAB_IQ3S) */
     uint8_t        moe_cached;
