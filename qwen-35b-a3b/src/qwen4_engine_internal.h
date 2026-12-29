@@ -216,7 +216,7 @@ struct qwen4_engine {
     q4_tokenizer  *tok;
     ple_cache     *ple;
 
-    /* mmap of shard 1 GGUF for CPU token_embd lookup (BF16 / Q5_K / Q6_K / Q8_0 / F32) */
+    /* mmap of shard 1 GGUF for CPU token_embd lookup (BF16 / Q5_K / Q6_K / Q8_0 / IQ4_NL / F32) */
     int            s1_fd;
     size_t         s1_sz;
     const uint8_t *s1_map;
@@ -364,6 +364,7 @@ struct qwen4_engine {
     float         *buf_shexp_out;
     float         *buf_moe_hid;
     float         *buf_moe_part;
+    q4_lm_mode     lm_mode;        /* from qwen4_create(): buf_logits has room for this mode only */
     float         *buf_logits;
     float         *buf_chunk_max;  /* [Q4_MAX_BATCH, 256] */
     uint32_t      *buf_hist_cnt;   /* [Q4_MAX_BATCH, 66] (fine-grain CPU readable) */
@@ -502,6 +503,8 @@ typedef struct {
     int      dry_n;
     bool     active;
 } penalty_ht;
+
+typedef struct { int32_t id; float val; } cand_pair;
 
 typedef struct {
     int32_t id[64];
@@ -695,7 +698,7 @@ static inline void disp_rms_quant(qwen4_engine *e, void *x, void *w, void *y, vo
 /* qwen4_engine_cpu.c */
 void     q4e_fast_copy_from_gpu(void *dst, const void *src, size_t n);
 size_t   q4e_read_mem_available_bytes(void);
-uint32_t q4e_gguf_find_tensor_type(const uint8_t *m, size_t sz, const char *target_name);
+bool     q4e_gguf_find_tensor(const uint8_t *m, size_t sz, const char *target_name, uint32_t *type, uint64_t *file_off);
 void     q4e_dequant_tok_embd_row(const qwen4_engine *e, int32_t id, float *dst2048);
 void     q4e_cpu_score_lm_cands(const qwen4_engine *e, const float *x_batch, uint32_t B);
 
@@ -708,7 +711,11 @@ void     q4e_fill_rope_1d(qwen4_engine *e, uint32_t p0, uint32_t count, int32_t 
 
 /* qwen4_engine_forward.c */
 void     q4e_load_single_tok_embd(qwen4_engine *e, int32_t id, float *dst2048);
-void     q4e_forward_trunk_batch(qwen4_engine *e,
+/* NULL if the engine's buffers can take this batch, or else what is wrong with it */
+const char *q4e_batch_error(const qwen4_engine *e, uint32_t pos0, uint32_t B, uint32_t n_rep, uint32_t commit_all,
+                            bool scores_for_all, q4_lm_mode lm_mode);
+/* Returns false, and does nothing, if q4e_batch_error() finds something */
+bool     q4e_forward_trunk_batch(qwen4_engine *e,
                                  const int32_t *seq_tokens, uint32_t pos0, uint32_t B,
                                  uint32_t n_rep, uint32_t commit_all,
                                  uint32_t rep_indices, uint32_t k_split, uint32_t branch_split,
@@ -722,6 +729,7 @@ int32_t  q4e_forward_mtp_draft_step(qwen4_engine *e, int32_t tok_id, const float
 
 /* qwen4_engine_sample.c */
 void     q4e_penalty_ht_build(penalty_ht *ht, const q4_sampler_cfg *scfg, const penalty_ctx *pctx);
+void     q4e_truncate_dist(const cand_pair *cp, int n, const q4_sampler_cfg *scfg, cand_dist *out);
 void     q4e_build_cand_dist(const uint32_t *cids, const float *cexa, uint32_t n_cands,
                              const q4_sampler_cfg *scfg, const penalty_ctx *pctx, cand_dist *out);
 void     q4e_build_token_dist(const qwen4_engine *e, uint32_t t_idx, q4_lm_mode lm_mode,

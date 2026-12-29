@@ -14,6 +14,7 @@
 #define Q4_MIX_TILE      256
 #define Q4_MAX_DRAFT     8
 #define Q4_MAX_CANDS     512
+#define Q4_SCREEN_CANDS  256 /* tokens that the 1-bit screening passes on to the exact scoring, about; the kernel allows no more */
 
 typedef enum {
     Q4_LM_EXACT_FULL  = 0, /* Full 248K Q5_K (reference verification) */
@@ -32,6 +33,7 @@ typedef struct {
     float    temp;              /* 0.0 = greedy */
     int      top_k;             /* default 20 */
     float    top_p;             /* default 0.95 */
+    float    min_p;             /* drop tokens less likely than min_p times the best one (0 = off) */
     float    presence_penalty;  /* OpenAI presence_penalty (subtracted once if seen in window) */
     float    frequency_penalty; /* OpenAI frequency_penalty (subtracted per occurrence in window) */
     int      repeat_last_n;     /* generated-token window for penalties (0 -> default 192) */

@@ -1596,13 +1596,34 @@ static void handle_chat_completions(server_state *st, int cfd, const char *origi
     if (!jv_mt) jv_mt = jobj_get(&req, "max_completion_tokens");
     if (jv_mt && jv_mt->type == J_NUM && jv_mt->nval >= 1) max_tokens = (int)jv_mt->nval;
 
-    q4_sampler_cfg scfg = { .temp = 0.7f, .top_k = 20, .top_p = 0.95f,
-                            .presence_penalty = 0.0f, .frequency_penalty = 0.0f, .repeat_last_n = 128,
+    /* Determine Qwen4 reasoning effort: default "off" unless requested */
+    const char *effort = "off";
+    const jval *jv_re = jobj_get(&req, "reasoning_effort");
+    if (jv_re && jv_re->type == J_STR && jv_re->sval) {
+        if (strcmp(jv_re->sval, "off") == 0 || strcmp(jv_re->sval, "none") == 0) effort = "off";
+        else if (strcmp(jv_re->sval, "low") == 0 || strcmp(jv_re->sval, "minimal") == 0) effort = "low";
+        else if (strcmp(jv_re->sval, "xhigh") == 0) effort = "xhigh";
+        else effort = "high";
+    } else {
+        const jval *jv_ctk = jobj_get(&req, "chat_template_kwargs");
+        const jval *jv_et  = jobj_get(jv_ctk, "enable_thinking");
+        if (!jv_et) jv_et = jobj_get(&req, "enable_thinking");
+        if (jv_et && jv_et->type == J_BOOL) {
+            effort = jv_et->bval ? "high" : "off";
+        }
+    }
+
+    /* Sampling: what the makers of the model recommend with and without thinking. The request can change each value. */
+    bool thinking = (strcmp(effort, "off") != 0);
+    q4_sampler_cfg scfg = { .temp = thinking ? 1.0f : 0.7f, .top_k = 20, .top_p = thinking ? 0.95f : 0.80f, .min_p = 0.0f,
+                            .presence_penalty = thinking ? 0.0f : 1.5f, .frequency_penalty = 0.0f, .repeat_last_n = 128,
                             .rng_state = (uint64_t)time(NULL) ^ (st->req_seq * 6364136223846793005ULL) };
     const jval *jv_temp = jobj_get(&req, "temperature");
     if (jv_temp && jv_temp->type == J_NUM) scfg.temp = (float)jv_temp->nval;
     const jval *jv_topp = jobj_get(&req, "top_p");
     if (jv_topp && jv_topp->type == J_NUM) scfg.top_p = (float)jv_topp->nval;
+    const jval *jv_minp = jobj_get(&req, "min_p");
+    if (jv_minp && jv_minp->type == J_NUM) scfg.min_p = (float)jv_minp->nval;
     const jval *jv_topk = jobj_get(&req, "top_k");
     if (jv_topk && jv_topk->type == J_NUM) scfg.top_k = (int)jv_topk->nval;
     const jval *jv_seed = jobj_get(&req, "seed");
@@ -1615,26 +1636,6 @@ static void handle_chat_completions(server_state *st, int cfd, const char *origi
     if (has_fp) scfg.frequency_penalty = (float)jv_fp->nval;
     const jval *jv_rln = jobj_get(&req, "repeat_last_n");
     if (jv_rln && jv_rln->type == J_NUM && jv_rln->nval >= 1) scfg.repeat_last_n = (int)jv_rln->nval;
-
-    /* Determine Qwen4 reasoning effort: default "off" unless requested */
-    const char *effort = "off";
-    const char *req_effort = "off";
-    const jval *jv_re = jobj_get(&req, "reasoning_effort");
-    if (jv_re && jv_re->type == J_STR && jv_re->sval) {
-        req_effort = jv_re->sval;
-        if (strcmp(jv_re->sval, "off") == 0 || strcmp(jv_re->sval, "none") == 0) effort = "off";
-        else if (strcmp(jv_re->sval, "low") == 0 || strcmp(jv_re->sval, "minimal") == 0) effort = "low";
-        else if (strcmp(jv_re->sval, "xhigh") == 0) effort = "xhigh";
-        else effort = "high";
-    } else {
-        const jval *jv_ctk = jobj_get(&req, "chat_template_kwargs");
-        const jval *jv_et  = jobj_get(jv_ctk, "enable_thinking");
-        if (!jv_et) jv_et = jobj_get(&req, "enable_thinking");
-        if (jv_et && jv_et->type == J_BOOL) {
-            effort = jv_et->bval ? "high" : "off";
-            req_effort = effort;
-        }
-    }
 
     const q4_tokenizer *tok = qwen4_get_tokenizer(st->eng);
     tok_vec prompt_toks = {0};
@@ -1761,28 +1762,9 @@ static void handle_chat_completions(server_state *st, int cfd, const char *origi
             st->eng, seq, cached, (uint32_t)prompt_toks.len, &scfg, &stats);
         qwen4_set_prefill_cb(st->eng, NULL, NULL);
 
-        /* Enforce a graceful thinking-token budget so reasoning loops cleanly close </think>
-         * and emit the final answer/tool call instead of burning all max_tokens and truncating */
-        int think_budget = 0;
-        if (strcmp(effort, "off") != 0) {
-            if (strcmp(req_effort, "minimal") == 0)      think_budget = 512;
-            else if (strcmp(effort, "low") == 0)         think_budget = 1024;
-            else if (strcmp(req_effort, "medium") == 0)  think_budget = 3072;
-            else if (strcmp(effort, "xhigh") == 0)       think_budget = 12288;
-            else                                         think_budget = 6144;
-            const char *env_tb = getenv("Q4_THINK_BUDGET");
-            if (env_tb && atoi(env_tb) >= 0) think_budget = atoi(env_tb);
-            if (think_budget > 0) {
-                int max_pct = (strcmp(effort, "low") == 0) ? 55 :
-                              (strcmp(effort, "xhigh") == 0) ? 75 : 65;
-                int cap_by_mt = (max_tokens * max_pct) / 100;
-                if (cap_by_mt < 64) cap_by_mt = 64;
-                if (think_budget > cap_by_mt) think_budget = cap_by_mt;
-                if (max_tokens > 1536 && think_budget > max_tokens - 1024) {
-                    think_budget = max_tokens - 1024;
-                }
-            }
-        }
+        /* Thinking ends where the model ends it. Q4_THINK_BUDGET closes it after that many tokens, against endless loops. */
+        const char *env_tb = getenv("Q4_THINK_BUDGET");
+        int think_budget = (thinking && env_tb) ? atoi(env_tb) : 0;
         qwen4_set_think_budget(st->eng, think_budget, TOK_THINK_END);
 
         int32_t stop_ids[2] = { TOK_IM_END, TOK_ENDOFTEXT };

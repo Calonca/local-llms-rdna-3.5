@@ -558,7 +558,7 @@ static void fill_rope_imrope_3d(qwen4_engine *e, uint32_t seq_pos, double pt, do
 
 void qwen4_set_images(qwen4_engine *e, const q4_image_span *imgs, int n_images) {
     if (!e) return;
-    if (n_images < 0) n_images = 0;
+    if (n_images < 0 || !imgs) n_images = 0;
     if (n_images > Q4_MAX_IMAGES) n_images = Q4_MAX_IMAGES;
     e->n_cur_imgs = n_images;
     if (n_images > 0 && imgs) {
