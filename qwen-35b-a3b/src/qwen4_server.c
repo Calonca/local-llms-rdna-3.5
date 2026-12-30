@@ -1896,6 +1896,7 @@ int main(int argc, char **argv) {
     uint32_t    ctx    = 131072;
     int         n_draft = 7;
     int         lm_mode = Q4_LM_2STAGE_Q1F;
+    int         output_rows_mb = 32;
     bool        lazy_load = (getenv("Q4_LAZY_LOAD") && atoi(getenv("Q4_LAZY_LOAD")) > 0);
     int         idle_unload = 0;
     const char *env_idle = getenv("Q4_IDLE_UNLOAD");
@@ -1917,6 +1918,7 @@ int main(int argc, char **argv) {
                 "  --ctx    <tokens>        Max context length (default: 131072)\n"
                 "  --draft  <K>             Speculative draft count, 0 to disable (default: 7)\n"
                 "  --lm-mode <0|1|2>        LM head mode: 0=exact, 1=2-stage Q1F (default), 2=Q2F\n"
+                "  --output-rows <MB|all>   Memory for rows of the output table, 0 = reserve nothing (default: 32)\n"
                 "  --lazy                   Delay model load until first /v1/chat/completions request\n"
                 "  --idle-unload <sec>      Unload model after N idle seconds (0 = stay loaded)\n"
                 "  --progress-file <path>   Optional JSON status file for external UI polling\n",
@@ -1935,6 +1937,10 @@ int main(int argc, char **argv) {
         else if ((strcmp(argv[i], "--ctx") == 0 || strcmp(argv[i], "-c") == 0) && i + 1 < argc) ctx = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) n_draft = atoi(argv[++i]);
         else if (strcmp(argv[i], "--lm-mode") == 0 && i + 1 < argc) lm_mode = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--output-rows") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            output_rows_mb = strcmp(v, "all") == 0 ? -1 : atoi(v);
+        }
         else if (strcmp(argv[i], "--lazy") == 0) lazy_load = true;
         else if (strcmp(argv[i], "--allow-local-images") == 0) g_local_images = true;
         else if (strcmp(argv[i], "--idle-unload") == 0 && i + 1 < argc) idle_unload = atoi(argv[++i]);
@@ -1964,6 +1970,7 @@ int main(int argc, char **argv) {
             .dflash_gguf_path = dflash,
             .max_ctx          = ctx,
             .lm_mode          = lm_mode,
+            .output_rows_mb   = output_rows_mb,
         },
         .mmproj_path     = mmproj,
         .vis             = NULL,

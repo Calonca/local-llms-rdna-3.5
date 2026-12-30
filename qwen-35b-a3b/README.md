@@ -100,6 +100,8 @@ With `--lazy --idle-unload 60`, the server listens in standby at 0 MiB GPU memor
 
 `--shard1` must be the GGUF file that `--model` was packed from. The server refuses to load another one.
 
+`--output-rows <MB|all>` matters on a computer that is short of memory. The exact scoring reads single rows of the 350 to 400 MB output table, which stays in the `.q4f` file. When other programs need memory, the system drops the table, and the rows come from the disk again. With a size in MB (at least 16, default 32), the engine keeps copies of the rows it used last. With `all`, it keeps the whole table, and with `0` it reserves nothing. The answers are the same with every value.
+
 Sampling, when the request does not say otherwise:
 
 | | `temperature` | `top_p` | `top_k` | `min_p` | `presence_penalty` |

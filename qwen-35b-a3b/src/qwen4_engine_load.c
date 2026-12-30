@@ -849,15 +849,9 @@ qwen4_engine *qwen4_create(const qwen4_cfg *cfg) {
     e->hist_tokens   = calloc(e->max_ctx, sizeof(int32_t));
     /* Checkpoint ring slots are lazy-allocated on first qwen4_save_checkpoint */
 
-    /* Pre-fault output.weight Q5_K/Q6_K (clean read-only file cache — reclaimable by OS, keeps Stage-2 at ~0.10 ms) */
-    if (cfg->lm_mode != Q4_LM_EXACT_FULL && e->output_q5k_mmap) {
-        size_t out_bytes = (size_t)e->hdr.n_vocab * 8u * (e->output_is_q6k ? 210u : 176u);
-        uintptr_t base = (uintptr_t)e->output_q5k_mmap & ~4095ULL;
-        size_t mlen = out_bytes + ((uintptr_t)e->output_q5k_mmap - base);
-        madvise((void *)base, mlen, MADV_WILLNEED);
-        volatile uint64_t sink = 0;
-        for (size_t off = 0; off < out_bytes; off += 4096u) sink += e->output_q5k_mmap[off];
-        (void)sink;
+    if (cfg->lm_mode != Q4_LM_EXACT_FULL) {
+        e->out_rows = output_rows_create(e->output_q5k_mmap, 8u * (e->output_is_q6k ? 210u : 176u), e->hdr.n_vocab, cfg->output_rows_mb);
+        if (!e->out_rows) { fprintf(stderr, "[qwen4] FATAL: no memory for the output rows\n"); qwen4_destroy(e); return NULL; }
     }
 
     /* Load optional Sagittarius-A DFlash2 parallel block drafter (~154 MiB VRAM) */
@@ -980,6 +974,7 @@ void qwen4_destroy(qwen4_engine *e) {
     dflash2_destroy(e->dflash);
     ple_cache_destroy(e->ple);
     q4_tok_free(e->tok);
+    output_rows_destroy(e->out_rows);
     if (e->q4f_map) { munmap((void *)e->q4f_map, e->q4f_sz); close(e->q4f_fd); }
     if (e->s1_map) { munmap((void *)e->s1_map, e->s1_sz); close(e->s1_fd); }
     hsa_rt_shutdown(&e->hsa);

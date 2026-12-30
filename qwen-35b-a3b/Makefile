@@ -11,7 +11,7 @@ LLD_GPU   ?= $(shell command -v ld.lld >/dev/null 2>&1 && echo ld.lld || echo "z
 READELF   ?= llvm-readelf
 
 KERNEL_SRCS := $(wildcard kernels/*.cl)
-ENGINE_OBJS := build/hsa_rt.o build/drm_rt.o build/bpe_tokenizer.o build/tokenizer.o build/ple_cache.o build/dflash2.o \
+ENGINE_OBJS := build/hsa_rt.o build/drm_rt.o build/bpe_tokenizer.o build/tokenizer.o build/ple_cache.o build/dflash2.o build/output_rows.o \
                build/qwen4_engine.o build/qwen4_engine_cpu.o build/qwen4_engine_load.o \
                build/qwen4_engine_state.o build/qwen4_engine_forward.o build/qwen4_engine_sample.o
 
@@ -35,7 +35,7 @@ verify-spills: build/qwen4_kernels.hsaco
 build/q4pack: src/q4pack.c src/q4f_format.h $(COMMON)/iq_tables.h | build
 	$(CC) $(CFLAGS) src/q4pack.c -o build/q4pack -lm
 
-build/qwen4_engine%.o: src/qwen4_engine%.c src/qwen4_engine.h src/qwen4_engine_internal.h src/q4f_format.h src/dflash2.h | build
+$(filter build/qwen4_engine%,$(ENGINE_OBJS)): build/%.o: src/%.c src/qwen4_engine.h src/qwen4_engine_internal.h src/q4f_format.h src/dflash2.h src/output_rows.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/qwen4_server.o: src/qwen4_server.c src/qwen4_engine.h src/qwen4_vision.h src/q4f_format.h $(COMMON)/http.h $(COMMON)/json.h | build
@@ -48,6 +48,9 @@ build/test_engine.o: src/test_engine.c src/qwen4_engine.h src/q4f_format.h | bui
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/bench_kernels.o: src/bench_kernels.c $(COMMON)/hsa_rt.h src/q4f_format.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/output_rows.o: src/output_rows.c src/output_rows.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/%.o: src/%.c | build
