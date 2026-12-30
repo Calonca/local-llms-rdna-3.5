@@ -117,6 +117,8 @@ Who may use the server:
 - Pages in a browser: only pages from this computer (`localhost`, `127.0.0.1`, `[::1]` or the `--host` address, any port), browser extensions, and desktop apps with their own scheme (`app://`). Other websites, and pages opened as a file, get error 403.
 - With `--host` you can choose another address than `127.0.0.1`, so that other computers can use the server too. There is no password. Other websites are still refused, but the server then accepts any host name in the address.
 
+When a client closes its connection, the server stops. While it reads the prompt, it finishes the block of at most 1,024 tokens it is working on. What it has read stays in memory, so the next request can go on from there.
+
 Images are sent as `data:` URLs. With `--allow-local-images`, a request can also name an image file on this computer (`file:///path/image.png`). It is off by default, because everyone who may use the server could then have your image files described.
 
 Useful environment variables:

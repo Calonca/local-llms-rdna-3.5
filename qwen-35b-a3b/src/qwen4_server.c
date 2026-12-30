@@ -1068,16 +1068,32 @@ typedef struct {
 
     /* SSE keepalive during long prefills (throttled comment pings) */
     double              last_hb_s;
+    bool                probed;
 } gen_stream_ctx;
 
-static void server_prefill_cb(uint32_t done_tok, uint32_t total_tok, double elapsed_ms, void *ud) {
+/* The client has closed the connection. One that only finished sending looks the same at first, but only a
+ * closed connection answers something written to it with a reset. Without streaming there is nothing to
+ * write before the answer, so there the end of sending counts as gone. */
+static bool client_gone(gen_stream_ctx *ctx) {
+    if (!http_client_gone(ctx->fd)) return false;
+    if (!ctx->stream) return true;
+    if (!ctx->probed) {
+        ctx->probed = true;
+        if (!send_all(ctx->fd, ":\n\n", 3)) return true;
+    }
+    struct pollfd p = { .fd = ctx->fd };
+    return poll(&p, 1, 0) > 0 && (p.revents & (POLLERR | POLLHUP));
+}
+
+static int server_prefill_cb(uint32_t done_tok, uint32_t total_tok, double elapsed_ms, void *ud) {
     gen_stream_ctx *ctx = (gen_stream_ctx *)ud;
     double tps = (done_tok > 0 && elapsed_ms > 1.0) ? ((double)done_tok / (elapsed_ms * 1e-3)) : 0.0;
     write_progress_json("reading", ctx->req_seq, done_tok, total_tok, ctx->cached_toks, tps);
     /* SSE keepalive: emit a ':' comment line (ignored by all SSE clients) so the
      * client / intermediate proxies never see an idle gap longer than ~5s during
      * long prefills. Without this, clients with a 300s read timeout drop the
-     * connection mid-prefill and the request is marked aborted after prefill. */
+     * connection mid-prefill. */
+    if (g_stop || client_gone(ctx)) ctx->aborted = true;
     if (ctx->stream && !ctx->aborted) {
         double now = srv_mono_s();
         if (now - ctx->last_hb_s >= 5.0) {
@@ -1089,6 +1105,7 @@ static void server_prefill_cb(uint32_t done_tok, uint32_t total_tok, double elap
             if (hl > 0 && !send_all(ctx->fd, hb, (size_t)hl)) ctx->aborted = true;
         }
     }
+    return ctx->aborted;
 }
 
 static bool sse_send_delta(gen_stream_ctx *ctx, const char *field, const char *text, size_t n) {
@@ -1422,6 +1439,7 @@ static void emit_text_chunk(gen_stream_ctx *ctx, const char *s, size_t n) {
 
 static int server_token_cb(int32_t tok_id, void *ud) {
     gen_stream_ctx *ctx = (gen_stream_ctx *)ud;
+    if (!ctx->aborted && client_gone(ctx)) ctx->aborted = true;
     if (ctx->aborted || ctx->hit_stop_str || g_stop) return 1;
 
     ctx->gen_toks++;
@@ -1716,10 +1734,6 @@ static void handle_chat_completions(server_state *st, int cfd, const char *origi
         }
     }
 
-    /* Set active image embeddings + 3D IMROPE before multi-turn prefix matching */
-    qwen4_set_images(st->eng, imgs, n_imgs);
-    uint32_t cached = qwen4_prepare_prefix(st->eng, prompt_toks.ids, (uint32_t)prompt_toks.len);
-    gctx.cached_toks = cached;
     gctx.max_tokens  = (uint32_t)max_tokens;
 
     int32_t *seq = malloc((size_t)(max_ctx_safe + 32u) * sizeof(int32_t));
@@ -1754,7 +1768,14 @@ static void handle_chat_completions(server_state *st, int cfd, const char *origi
     stats.use_ple_prefetch = 1;
 
     int n_gen = 0;
+    uint32_t cached = 0;
+    /* A client that left while its request waited: do not touch the conversation in the engine */
+    if (g_stop || client_gone(&gctx)) gctx.aborted = true;
     if (!gctx.aborted) {
+        /* Set active image embeddings + 3D IMROPE before multi-turn prefix matching */
+        qwen4_set_images(st->eng, imgs, n_imgs);
+        cached = qwen4_prepare_prefix(st->eng, prompt_toks.ids, (uint32_t)prompt_toks.len);
+        gctx.cached_toks = cached;
         /* Save prefix checkpoint right BEFORE the 3-4 token generation prompt so abort+new-message reuses cached prefix */
         qwen4_set_ckpt_pos(st->eng, (prompt_base_len >= 64) ? (uint32_t)prompt_base_len : 0u);
         qwen4_set_prefill_cb(st->eng, server_prefill_cb, &gctx);
@@ -1815,7 +1836,10 @@ static void handle_chat_completions(server_state *st, int cfd, const char *origi
             send_all(cfd, fin.data, fin.len);
             sb_free(&fin);
         }
-    } else {
+    } else if (g_stop && gctx.aborted) {
+        const char *err = "{\"error\":{\"message\":\"The server is stopping\",\"type\":\"server_error\"}}";
+        send_http_json(cfd, origin, 503, "Service Unavailable", err, strlen(err));
+    } else if (!gctx.aborted) {
         sbuf resp; sb_init(&resp, gctx.acc_content.len + gctx.acc_reasoning.len + 1024);
         sb_printf(&resp,
             "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":%s,"

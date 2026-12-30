@@ -487,6 +487,10 @@ void dflash2_reset(dflash2_ctx *df) {
     df->ctx_len = 0u;
 }
 
+void dflash2_keep_last(dflash2_ctx *df, uint32_t n) {
+    if (df && df->ctx_len > n) df->ctx_len = n;
+}
+
 size_t dflash2_kv_bytes(const dflash2_ctx *df) {
     if (!df) return 0u;
     return (size_t)df->n_layer * 2u * DF2_SWA_WIN * 2u * 128u * sizeof(uint16_t);
