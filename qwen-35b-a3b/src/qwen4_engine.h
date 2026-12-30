@@ -106,8 +106,9 @@ uint32_t qwen4_get_kv_pages(const qwen4_engine *eng);
 /* Engine's effective max context length (after internal clamping) */
 uint32_t qwen4_get_max_ctx(const qwen4_engine *eng);
 
-/* Optional prefill progress callback invoked periodically during prefill */
-typedef void (*q4_prefill_cb)(uint32_t done_tok, uint32_t total_tok, double elapsed_ms, void *ud);
+/* Optional prefill progress callback invoked periodically during prefill. Non-zero stops the prefill after the
+ * current block. The engine then stands at the end of that block, and the next request can go on from there. */
+typedef int (*q4_prefill_cb)(uint32_t done_tok, uint32_t total_tok, double elapsed_ms, void *ud);
 void qwen4_set_prefill_cb(qwen4_engine *eng, q4_prefill_cb cb, void *ud);
 
 /* Native Qwen4 multimodal image embeddings + 3D IMROPE ([11, 11, 10, 0]) */
@@ -127,7 +128,8 @@ void qwen4_set_images(qwen4_engine *eng, const q4_image_span *imgs, int n_images
 
 /* Run prefill on tokens[start_pos .. n_tokens-1] (full sequence passed for PLE n-gram context).
  * Computes logits & h_nextn for the last token (tokens[n_tokens-1]).
- * Returns sampled first generated token */
+ * Returns sampled first generated token, or -1 if it failed or the callback stopped it (then
+ * stats->n_prefill_tok has the number of tokens that were read) */
 int32_t qwen4_prefill_and_sample_first(qwen4_engine *eng,
                                        const int32_t *seq_tokens, uint32_t start_pos, uint32_t n_tokens,
                                        q4_sampler_cfg *scfg, q4_gen_stats *stats);

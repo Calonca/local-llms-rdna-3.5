@@ -28,6 +28,9 @@ uint32_t dflash2_ctx_len(const dflash2_ctx *df);
 /* Reset SWA-2048 ring KV cache */
 void     dflash2_reset(dflash2_ctx *df);
 
+/* Only the last n tokens before the current position are in the cache (those before them were not injected) */
+void     dflash2_keep_last(dflash2_ctx *df, uint32_t n);
+
 /* Save/restore 10 MiB SWA-2048 ring KV cache (for checkpoints & multi-session KV swap) */
 size_t   dflash2_kv_bytes(const dflash2_ctx *df);
 void     dflash2_save_kv(dflash2_ctx *df, void *dst, uint32_t *out_ctx_len);

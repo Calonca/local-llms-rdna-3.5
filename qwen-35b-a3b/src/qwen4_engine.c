@@ -50,7 +50,7 @@ int32_t qwen4_prefill_and_sample_first(qwen4_engine *e,
 
     uint32_t pos = start_pos;
     uint32_t pf_total = (n_tokens > start_pos) ? (n_tokens - start_pos) : 0u;
-    uint32_t last_chunk = 0;
+    e->pf_stop = false;
     if (e->prefill_cb && pf_total > 0u) e->prefill_cb(0u, pf_total, 0.0, e->prefill_cb_ud);
     /* Async PLE NVMe lookahead prefetch: kick off background 8-thread reads for first 2 chunks immediately */
     if (pf_total > 8u) {
@@ -58,7 +58,7 @@ int32_t qwen4_prefill_and_sample_first(qwen4_engine *e,
         ple_cache_prefetch_range(e->ple, seq_tokens, start_pos, init_pf);
     }
     uint32_t ple_pf_cursor = start_pos + ((pf_total > 8u) ? ((pf_total < 2u * pf_batch) ? pf_total : (2u * pf_batch)) : 0u);
-    while (pos < n_tokens) {
+    while (pos < n_tokens && !e->pf_stop) {
         uint32_t chunk = n_tokens - pos;
         if (chunk > pf_batch) chunk = pf_batch;
         if (ckpt_at > pos && pos + chunk > ckpt_at) chunk = ckpt_at - pos;
@@ -92,22 +92,25 @@ int32_t qwen4_prefill_and_sample_first(qwen4_engine *e,
         e->pf_cb_total = 0u;
         e->pending_rep = 0;
         e->pending_rep_idx = 0;
+        if (e->prefill_cb && e->prefill_cb(pos + chunk - start_pos, pf_total, (q4e_now_s() - t0) * 1e3, e->prefill_cb_ud)) {
+            e->pf_stop = true;
+        }
         if (e->dflash && e->df_tap_n > 0u) {
             dflash2_inject(e->dflash, pos + e->df_tap_t0, e->df_tap_n);
             e->df_tap_n = 0u;
-            if (hit_ckpt || is_last) hsa_rt_sync(&e->hsa);
+            if (hit_ckpt || is_last || e->pf_stop) hsa_rt_sync(&e->hsa);
         }
-        if (hit_ckpt) {
-            /* Save trunk hidden state of (ckpt_at - 1) BEFORE q4e_forward_mtp_kv_fill reuses buf_res_hc */
+        if (hit_ckpt || (e->pf_stop && !is_last)) {
+            /* Save trunk hidden state of the last token read BEFORE q4e_forward_mtp_kv_fill reuses buf_res_hc */
             memcpy(e->buf_mtp_h, e->buf_res_hc + (size_t)(chunk - 1u) * 8192u, 8192u * sizeof(float));
             if (!e->dflash && chunk > 1u) {
                 q4e_forward_mtp_kv_fill(e, seq_tokens + pos + 1u, e->buf_res_hc, pos, chunk - 1u);
             }
-            e->cur_pos = ckpt_at;
-            e->mtp_pos = ckpt_at - 1u;
-            qwen4_save_checkpoint(e);
-            /* Bridge blk.40 slot (ckpt_at - 1) for the trailing generation-prompt tokens */
-            if (!e->dflash) q4e_forward_mtp_kv_fill(e, seq_tokens + ckpt_at, e->buf_mtp_h, ckpt_at - 1u, 1u);
+            e->cur_pos = pos + chunk;
+            e->mtp_pos = pos + chunk - 1u;
+            if (hit_ckpt) qwen4_save_checkpoint(e);
+            /* Bridge blk.40 slot (ckpt_at - 1) for the trailing generation-prompt tokens. After a stop, the next prefill does it. */
+            if (!e->dflash && !e->pf_stop) q4e_forward_mtp_kv_fill(e, seq_tokens + ckpt_at, e->buf_mtp_h, ckpt_at - 1u, 1u);
         } else if (!e->dflash) {
             /* Keep blk.40 MTP KV cache 100% populated over the prompt (~0.1 ms/chunk) */
             uint32_t n_fill = is_last ? (chunk > 0 ? chunk - 1u : 0u) : chunk;
@@ -115,29 +118,28 @@ int32_t qwen4_prefill_and_sample_first(qwen4_engine *e,
                 q4e_forward_mtp_kv_fill(e, seq_tokens + pos + 1u, e->buf_res_hc, pos, n_fill);
             }
         }
-        (void)last_chunk;
-        last_chunk = chunk;
         pos += chunk;
-        uint32_t pf_done = pos - start_pos;
-        if (e->prefill_cb) {
-            e->prefill_cb(pf_done, pf_total, (q4e_now_s() - t0) * 1e3, e->prefill_cb_ud);
-        }
     }
-    e->cur_pos = n_tokens;
-    e->mtp_pos = (n_tokens > 0) ? (n_tokens - 1u) : 0u;
-    e->n_hist_imgs = e->n_cur_imgs;
+    e->cur_pos = pos;
+    e->mtp_pos = pos - 1u;
+    e->n_hist_imgs = 0;
     for (int k = 0; k < e->n_cur_imgs; k++) {
-        e->hist_imgs[k] = e->cur_imgs[k];
-        e->hist_imgs[k].embd = NULL;
+        if (e->cur_imgs[k].start_pos >= pos) continue;
+        e->hist_imgs[e->n_hist_imgs] = e->cur_imgs[k];
+        e->hist_imgs[e->n_hist_imgs++].embd = NULL;
+    }
+    /* The drafter got nothing between start_pos and df_inj_from. A full prefill replaces its whole window after that. */
+    if (e->dflash && pos < n_tokens && df_inj_from > start_pos) {
+        dflash2_keep_last(e->dflash, (pos > df_inj_from) ? (pos - df_inj_from) : 0u);
     }
 
-    int32_t first_tok = q4e_sample_from_token_output(e, 0u, lm_mode, scfg, NULL);
+    int32_t first_tok = e->pf_stop ? -1 : q4e_sample_from_token_output(e, 0u, lm_mode, scfg, NULL);
     /* Save last token's trunk hidden state into buf_mtp_h for immediate MTP drafting */
-    memcpy(e->buf_mtp_h, e->buf_h_nextn, 8192u * sizeof(float));
+    if (pos == n_tokens) memcpy(e->buf_mtp_h, e->buf_h_nextn, 8192u * sizeof(float));
 
     if (stats) {
         stats->t_prefill_ms  = (q4e_now_s() - t0) * 1e3;
-        stats->n_prefill_tok = (int)(n_tokens - start_pos);
+        stats->n_prefill_tok = (int)(pos - start_pos);
     }
     return first_tok;
 }

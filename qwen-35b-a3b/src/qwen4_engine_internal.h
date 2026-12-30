@@ -460,6 +460,7 @@ struct qwen4_engine {
     uint32_t       pf_cb_base;
     uint32_t       pf_cb_total;
     double         pf_cb_t0;
+    bool           pf_stop;     /* the callback asked to stop */
 
     /* Multimodal image embedding injection + 3D IMROPE state */
     q4_image_span  cur_imgs[Q4_MAX_IMAGES];

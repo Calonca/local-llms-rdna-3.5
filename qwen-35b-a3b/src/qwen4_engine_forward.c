@@ -650,7 +650,7 @@ bool q4e_forward_trunk_batch(qwen4_engine *e,
                 hsa_rt_wait_handle(&e->hsa, pf_prev_h);
                 uint32_t est = e->pf_cb_base + (uint32_t)(((uint64_t)B * (pf_prev_il + 1u)) / e->hdr.n_layer);
                 if (est > e->pf_cb_total) est = e->pf_cb_total;
-                e->prefill_cb(est, e->pf_cb_total, (q4e_now_s() - e->pf_cb_t0) * 1e3, e->prefill_cb_ud);
+                if (e->prefill_cb(est, e->pf_cb_total, (q4e_now_s() - e->pf_cb_t0) * 1e3, e->prefill_cb_ud)) e->pf_stop = true;
             }
             pf_prev_h  = cur_h;
             pf_prev_il = il;
