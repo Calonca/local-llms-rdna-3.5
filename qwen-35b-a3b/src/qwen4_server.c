@@ -180,7 +180,7 @@ static void render_tool_calls_xml(const jval *tcs, sbuf *out) {
                 sb_puts(out, ">\n");
                 const jval *av = &amap->items[k];
                 if (av->type == J_STR) sb_append(out, av->sval, av->slen);
-                else sb_append(out, av->raw, av->raw_len);
+                else sb_append_json(out, av);
                 sb_puts(out, "\n</parameter>\n");
             }
         }
@@ -569,8 +569,11 @@ static void build_qwen4_prompt_tokens(const q4_tokenizer *tok,
             "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
         for (size_t i = 0; i < tools->count; i++) {
             const jval *t = &tools->items[i];
-            sb_append(&sys0, t->raw, t->raw_len);
-            sb_putc(&sys0, '\n');
+            const jval *fn = jobj_get(t, "function");
+            bool whole = fn && strcmp(jstr_or(jobj_get(t, "type"), ""), "function") == 0;
+            if (!whole) sb_puts(&sys0, "{\"type\": \"function\", \"function\": ");
+            sb_append_json(&sys0, whole || !fn ? t : fn);
+            sb_puts(&sys0, whole ? "\n" : "}\n");
         }
         sb_puts(&sys0, "</tools>\n\nIf you choose to call a function, use exactly this format:\n");
         tv_encode_text(out_toks, tok, sys0.data, sys0.len, false);

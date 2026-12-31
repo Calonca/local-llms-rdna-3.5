@@ -243,6 +243,27 @@ static void test_json(void) {
     check("JSON: 60 levels", parses(deep + 140, 120, &v));
     check("JSON: 200 levels", !parses(deep, 400, &v));
 
+    /* As Python's json.dumps writes it, which the chat templates use */
+    static const char *written[][2] = {
+        { "{\"a\":[1,2,{\"b\":null}],\"c\":true}", "{\"a\": [1, 2, {\"b\": null}], \"c\": true}" },
+        { "{ \"a\" :\n[ 1 ,2 ] , \"\":{},\"d\":[ ] }", "{\"a\": [1, 2], \"\": {}, \"d\": []}" },
+        { "[\"\\u00e9\\/\\u0001\\ud83d\\ude00\\t\\\\\",\"\x7f<&>\"]", "[\"é/\\u0001\xf0\x9f\x98\x80\\t\\\\\", \"\x7f<&>\"]" },
+        { "[0,-0,-7,12345678901234567890,1.0,1.50,-0.0,0.1,1e3,2.5E-3]", "[0, 0, -7, 12345678901234567890, 1.0, 1.5, -0.0, 0.1, 1000.0, 0.0025]" },
+        { "[1e15,1e16,1e+21,1e-4,1e-5,1e-7,123456.789,0.30000000000000004,5e-324]", "[1000000000000000.0, 1e+16, 1e+21, 0.0001, 1e-05, 1e-07, 123456.789, 0.30000000000000004, 5e-324]" },
+    };
+    ok = true;
+    for (size_t i = 0; i < sizeof(written) / sizeof(*written); i++) {
+        jparser p = { written[i][0], strlen(written[i][0]), 0 };
+        sbuf b;
+        sb_init(&b, 1);
+        if (!jparse_val(&p, &v, 0)) { ok = false; sb_free(&b); continue; }
+        sb_append_json(&b, &v);
+        if (strcmp(b.data, written[i][1]) != 0) { ok = false; printf("is:     %s\nshould: %s\n", b.data, written[i][1]); }
+        jval_free(&v);
+        sb_free(&b);
+    }
+    check("JSON: written as the chat templates write it", ok);
+
     /* A request cut at every place, and with random bytes changed */
     static const char text[] = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"a\\\"\\u00e9\\ud83d\\ude00\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"1\"}]}],\"stream\":true,\"temperature\":0.5}";
     const size_t n = sizeof(text) - 1;

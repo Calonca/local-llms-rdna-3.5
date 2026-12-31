@@ -38,6 +38,10 @@ struct jval {
     size_t      count;
 };
 
+/* Writes a value the way the chat templates of the models do (Python's json.dumps with ensure_ascii=False):
+ * a space after each comma and colon, text without needless escapes, however the client wrote it */
+void sb_append_json(sbuf *b, const jval *v);
+
 typedef struct {
     const char *s;
     size_t      len;
