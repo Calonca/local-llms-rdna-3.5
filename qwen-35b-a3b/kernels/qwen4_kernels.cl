@@ -11,6 +11,7 @@
 #include "k_gdn.cl"
 #include "k_attention.cl"
 #include "k_attention_wmma.cl"
+#include "k_gdn_wmma.cl"
 #include "k_moe_router.cl"
 #include "k_moe_iq.cl"
 #include "k_moe_wmma_indirect.cl"

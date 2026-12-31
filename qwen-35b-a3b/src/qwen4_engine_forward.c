@@ -617,7 +617,15 @@ bool q4e_forward_trunk_batch(qwen4_engine *e,
                              bt, (t0 == 0u) ? n_rep : 0u, commit_all, (t0 == 0u) ? rep_indices : 0u, k_split, branch_split };
                     hsa_rt_dispatch(&e->hsa, e->K.gdn_conv_silu, (8192u / 256u) * 256u, 1, 1, 256, 1, 1, 0, &ac, sizeof(ac), true);
                 }
-                {
+                bool replay = (t0 == 0u && n_rep > 0u);
+                if (commit_all && !replay && branch_split == 0u && !e->ssm_fp16 && bt >= 16u && !getenv("Q4_NO_PROMPT_GDN")) {
+                    /* Prompts: 32 tokens at a time */
+                    struct __attribute__((packed)) {
+                        void *qc; void *qz; void *ba; void *dt; void *sa; void *sn; void *st; void *out_q8; uint32_t B; float eps;
+                    } ag = { e->buf_qkv_conv, e->buf_qkvz, e->buf_ba, L->ssm_dt, L->ssm_a, L->ssm_norm,
+                             e->ssm_state[ri], e->buf_xq8_mix, bt, e->hdr.rms_eps };
+                    hsa_rt_dispatch(&e->hsa, e->K.gdn_prompt_wmma, 32u * 512u, 1, 1, 512, 1, 1, 0, &ag, sizeof(ag), true);
+                } else {
                     /* FUSED gdn_recurrent_fused -> directly outputs act_q8_64 into buf_xq8_mix */
                     struct __attribute__((packed)) {
                         void *qc; void *qz; void *ba; void *dt; void *sa; void *sn; void *st; void *fk;

@@ -181,6 +181,7 @@ typedef struct {
     int indexer_score_pools_paged;
     int indexer_score_pools_paged_shared;
     int flash_attn_gqa_gated_q8_paged;
+    int gdn_prompt_wmma;
     int attn_prompt_q16;
     int attn_prompt_union;
     int flash_attn_prompt_wmma_q8;
