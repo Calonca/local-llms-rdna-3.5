@@ -1,291 +1,164 @@
-/* Attention for 2 to 16 tokens with more than 256 keys: like flash_attn_*_splitk in attention.cl, but
- * a group reads the keys and values once for all its tokens. The queries are first rounded to 8 bits,
- * so that the products with the keys are whole numbers. flash_attn_splitk_reduce_gated_q8 puts the
- * parts together.
- *   Grid: (4 * 256, ceil(B / 8), n_splits), groups of 256: 8 heads and up to 8 tokens per group */
+/* Attention for 2 to 16 tokens at once, with the matrix instruction (WMMA)
+ *
+ * This is for guesses that are checked together, and for the end of a prompt. The keys are cut into
+ * parts, as in flash_attn_*_splitk in attention.cl, and flash_attn_splitk_reduce_gated_q8 puts the parts
+ * together. A group does one part for 4 heads that share keys and values, one head per wave. It takes 16
+ * keys at a time: the queries times the keys, one step of the softmax for each token, and then the weights
+ * times the values. All of them are 16-bit floats, so the queries keep the precision that they have for a
+ * single token.
+ *   window: 1 for the last 2048 tokens, from the ring, 0 for all tokens, from the pages
+ *   Grid: (8 * 128, 1, n_splits), groups of 128 */
 
-/* One head of a query (128 values) as 8-bit numbers. *out_qsc includes the 1 / sqrt(128). */
-static inline uint32_t attn_quant_q4_pack(float4_t q4, float *out_qsc) {
-    float amax = fast_fabsf(q4.x);
-    float a1 = fast_fabsf(q4.y), a2 = fast_fabsf(q4.z), a3 = fast_fabsf(q4.w);
-    if (a1 > amax) amax = a1;
-    if (a2 > amax) amax = a2;
-    if (a3 > amax) amax = a3;
-    amax = wave32_max(amax);
-    float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
-    *out_qsc = amax * (0.08838834764831845f / 127.0f); /* includes 1/sqrt(128) */
-    int i0 = (int)(q4.x * inv + (q4.x >= 0.0f ? 0.5f : -0.5f));
-    int i1 = (int)(q4.y * inv + (q4.y >= 0.0f ? 0.5f : -0.5f));
-    int i2 = (int)(q4.z * inv + (q4.z >= 0.0f ? 0.5f : -0.5f));
-    int i3 = (int)(q4.w * inv + (q4.w >= 0.0f ? 0.5f : -0.5f));
-    if (i0 > 127) i0 = 127; else if (i0 < -127) i0 = -127;
-    if (i1 > 127) i1 = 127; else if (i1 < -127) i1 = -127;
-    if (i2 > 127) i2 = 127; else if (i2 < -127) i2 = -127;
-    if (i3 > 127) i3 = 127; else if (i3 < -127) i3 = -127;
-    return ((uint32_t)(uint8_t)(int8_t)i0)
-         | ((uint32_t)(uint8_t)(int8_t)i1 << 8)
-         | ((uint32_t)(uint8_t)(int8_t)i2 << 16)
-         | ((uint32_t)(uint8_t)(int8_t)i3 << 24);
+typedef float float8_v __attribute__((ext_vector_type(8)));
+typedef half  half16_v __attribute__((ext_vector_type(16)));
+
+static inline float swap16_f32(float v) {
+    return __builtin_bit_cast(float, swap16_u32(__builtin_bit_cast(uint32_t, v)));
 }
 
-#define ATTN_LOAD_Q_TOK(TI, QQ, QSC) \
-    if ((TI) < cn) { \
-        float4_t _q4 = ((const __global float4_t *)(Q + ((uint64_t)(t0 + (TI)) * 32u + h) * 128u + lane * 4u))[0]; \
-        (QQ) = attn_quant_q4_pack(_q4, &(QSC)); \
+/* Each half of the wave has 8 of the 16 weights, the even or the odd ones. Every lane gets all 16,
+ * in order, as 16-bit floats. */
+static inline half16_v pack_p8_to_half16(const float p[8], uint32_t hi16) {
+    union { uint32_t u[8]; half16_v h; } out;
+    #pragma unroll
+    for (uint32_t i = 0; i < 4u; i++) {
+        uint32_t mine = (uint32_t)f32_to_f16(p[2u * i]) | ((uint32_t)f32_to_f16(p[2u * i + 1u]) << 16), other = swap16_u32(mine);
+        uint32_t even = hi16 ? other : mine, odd = hi16 ? mine : other;
+        out.u[2u * i]      = (even & 0xFFFFu) | (odd << 16);
+        out.u[2u * i + 1u] = (even >> 16)     | (odd & 0xFFFF0000u);
     }
+    return out.h;
+}
 
-#define ATTN_STEP_TOK_GLOBAL(TI, QQ, QSC, M, L, O0, O1, O2, O3) \
-    if ((TI) < cn && kv_pos <= (pos0 + t0 + (TI))) { \
-        float _sc = wave32_sum((float)sdot4_ss((QQ), kw, 0) * sk) * (QSC); \
-        float _mn = (_sc > (M)) ? _sc : (M); \
-        float _al = fast_expf((M) - _mn); \
-        float _p  = fast_expf(_sc - _mn); \
-        (L)  = (L)  * _al + _p; \
-        (O0) = (O0) * _al + _p * v0; (O1) = (O1) * _al + _p * v1; \
-        (O2) = (O2) * _al + _p * v2; (O3) = (O3) * _al + _p * v3; \
-        (M)  = _mn; \
-    }
+/* 4 signed bytes times a scale */
+static inline half4 bytes_to_half4(uint32_t w, float s) {
+    return (half4)((half)((float)(int8_t)w * s), (half)((float)(int8_t)(w >> 8) * s),
+                   (half)((float)(int8_t)(w >> 16) * s), (half)((float)(int8_t)(w >> 24) * s));
+}
 
-#define ATTN_STEP_TOK_SWA(TI, QQ, QSC, M, L, O0, O1, O2, O3) \
-    if ((TI) < cn) { \
-        uint32_t _cp = pos0 + t0 + (TI); \
-        if (kv_pos <= _cp && (_cp - kv_pos) <= 2047u) { \
-            float _sc = wave32_sum((float)sdot4_ss((QQ), kw, 0) * sk) * (QSC); \
-            float _mn = (_sc > (M)) ? _sc : (M); \
-            float _al = fast_expf((M) - _mn); \
-            float _p  = fast_expf(_sc - _mn); \
-            (L)  = (L)  * _al + _p; \
-            (O0) = (O0) * _al + _p * v0; (O1) = (O1) * _al + _p * v1; \
-            (O2) = (O2) * _al + _p * v2; (O3) = (O3) * _al + _p * v3; \
-            (M)  = _mn; \
-        } \
-    }
-
-#define ATTN_STORE_PART_TOK(TI, M, L, O0, O1, O2, O3) \
-    if ((TI) < cn) { \
-        uint64_t _si = ((uint64_t)(t0 + (TI)) * 32u + h) * n_splits + sp; \
-        if (lane == 0u) part_ml[_si] = (float2_t)((M), (L)); \
-        if ((L) > 0.0f) { \
-            ((__global float4_t *)(part_o + _si * 128u + lane * 4u))[0] = (float4_t)((O0), (O1), (O2), (O3)); \
-        } \
-    }
-
-/* The last 2048 tokens, from the ring */
-__kernel void flash_attn_swa_splitk_b8(
-    __global const float   *Q,
-    __global const uint8_t *swa_kv_base,
-    __global float         *part_o,
-    __global float2_t      *part_ml,
-    uint32_t swa_idx,
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__kernel void flash_attn_few_wmma(
+    __global const float *Q,       /* [B, 32, 128] */
+    __global const void  *kv,      /* the ring, or the addresses of the pages */
+    __global float       *part_o,  /* [B, 32, n_splits, 128] */
+    __global float2_t    *part_ml, /* [B, 32, n_splits] */
+    uint32_t slot,
     uint32_t pos0,
     uint32_t B,
-    uint32_t n_splits)
+    uint32_t n_splits,
+    uint32_t window)
 {
-    uint32_t grp  = wg_x();
-    uint32_t hkv  = grp >> 1;
-    uint32_t t0   = wg_y() * 8u;
-    uint32_t sp   = wg_z();
-    if (t0 >= B || sp >= n_splits) return;
-    uint32_t cn   = (B - t0 < 8u) ? (B - t0) : 8u;
-    uint32_t lid  = lid_x(), wave = lid >> 5, lane = lid & 31u, g = lane >> 3;
-    uint32_t h    = grp * 8u + wave;
+    uint32_t grp = wg_x(), hkv = grp >> 2, sp = wg_z();
+    uint32_t lid = lid_x(), wave = __builtin_amdgcn_readfirstlane(lid >> 5), lane = lid & 31u;
+    uint32_t id16 = lane & 15u, hi16 = lane >> 4;
+    uint32_t h = grp * 4u + wave;
 
-    uint32_t w_beg = (pos0 + t0 >= 2047u) ? (pos0 + t0 - 2047u) : 0u;
-    uint32_t w_end = pos0 + t0 + cn;
-    uint32_t w_len = w_end - w_beg;
-    uint32_t chunk = ((w_len + n_splits - 1u) / n_splits + 15u) & ~15u;
-    uint32_t k_beg = w_beg + sp * chunk;
-    uint32_t k_end = k_beg + chunk;
-    if (k_end > w_end) k_end = w_end;
-
-    if (k_beg >= w_end) {
-        if (lane == 0u) {
-            for (uint32_t ti = 0; ti < cn; ti++) {
-                part_ml[((uint64_t)(t0 + ti) * 32u + h) * n_splits + sp] = (float2_t)(-1e30f, 0.0f);
-            }
-        }
+    /* The keys that any of the tokens sees */
+    uint32_t end   = pos0 + B;
+    uint32_t begin = (window && pos0 > 2047u) ? pos0 - 2047u : 0u;
+    uint32_t chunk = ((end - begin + n_splits - 1u) / n_splits + 15u) & ~15u;
+    uint32_t k_beg = begin + sp * chunk;
+    uint32_t k_end = (k_beg + chunk < end) ? k_beg + chunk : end;
+    if (k_beg >= end) {
+        if (hi16 == 0u && id16 < B) part_ml[((uint64_t)id16 * 32u + h) * n_splits + sp] = (float2_t)(-1e30f, 0.0f);
         return;
     }
 
-    uint32_t qq0=0,qq1=0,qq2=0,qq3=0,qq4=0,qq5=0,qq6=0,qq7=0;
-    float qs0=0,qs1=0,qs2=0,qs3=0,qs4=0,qs5=0,qs6=0,qs7=0;
-    ATTN_LOAD_Q_TOK(0u, qq0, qs0); ATTN_LOAD_Q_TOK(1u, qq1, qs1);
-    ATTN_LOAD_Q_TOK(2u, qq2, qs2); ATTN_LOAD_Q_TOK(3u, qq3, qs3);
-    ATTN_LOAD_Q_TOK(4u, qq4, qs4); ATTN_LOAD_Q_TOK(5u, qq5, qs5);
-    ATTN_LOAD_Q_TOK(6u, qq6, qs6); ATTN_LOAD_Q_TOK(7u, qq7, qs7);
+    /* 128 values are 8 times 16 */
+    __local half16_v l_Q[4][8][16];  /* [head][8][token] */
+    __local half4    l_K[8][16][4];  /* [8][key] */
+    __local half     l_V[8][16][16]; /* [8][value][key] */
 
-    float m0=-1e30f,m1=-1e30f,m2=-1e30f,m3=-1e30f,m4=-1e30f,m5=-1e30f,m6=-1e30f,m7=-1e30f;
-    float l0=0,l1=0,l2=0,l3=0,l4=0,l5=0,l6=0,l7=0;
-    float o0a=0,o0b=0,o0c=0,o0d=0, o1a=0,o1b=0,o1c=0,o1d=0;
-    float o2a=0,o2b=0,o2c=0,o2d=0, o3a=0,o3b=0,o3c=0,o3d=0;
-    float o4a=0,o4b=0,o4c=0,o4d=0, o5a=0,o5b=0,o5c=0,o5d=0;
-    float o6a=0,o6b=0,o6c=0,o6d=0, o7a=0,o7b=0,o7c=0,o7d=0;
+    #pragma unroll
+    for (uint32_t i = 0; i < 4u; i++) {
+        /* a wave has 4 * 16 tokens and values to do per 32 of them */
+        uint32_t t = id16, at = hi16 * 64u + i * 16u;
+        half16_v q = (half16_v)(0.0f);
+        if (t < B) {
+            const __global float4_t *p = (const __global float4_t *)(Q + ((uint64_t)t * 32u + h) * 128u + at);
+            float4_t a = p[0], b = p[1], c = p[2], d = p[3];
+            const float s = 0.08838834764831845f; /* 1 / sqrt(128) */
+            float v[16] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w, d.x, d.y, d.z, d.w };
+            #pragma unroll
+            for (uint32_t j = 0; j < 16u; j++) q[j] = (half)(v[j] * s);
+        }
+        l_Q[wave][at >> 4][t] = q;
+    }
 
-    __local uint32_t l_K[16][32];
-    __local uint16_t l_Ksc[16][4];
-    __local uint32_t l_V[16][32];
-    __local uint16_t l_Vsc[16][4];
-
-    uint64_t lbase = (uint64_t)(swa_kv_base + (uint64_t)swa_idx * MUSE_SWA_LAYER_STRIDE);
+    float    best = -1e30f, sum = 0.0f; /* the largest score so far, and the sum of the weights, for token id16 */
+    float8_v o[8];
+    #pragma unroll
+    for (int d = 0; d < 8; d++) o[d] = (float8_v)(0.0f);
 
     #pragma clang loop unroll(disable)
     for (uint32_t b0 = k_beg; b0 < k_end; b0 += 16u) {
         uint32_t bn = (k_end - b0 < 16u) ? (k_end - b0) : 16u;
-        for (uint32_t pass = 0; pass < 2u; pass++) {
-            uint32_t k = pass * 8u + wave;
+        {
+            uint32_t k = lid >> 3, d = lid & 7u;
+            half4 kh[4], vh[4];
+            #pragma unroll
+            for (uint32_t i = 0; i < 4u; i++) kh[i] = vh[i] = (half4)(0.0f);
             if (k < bn) {
-                uint32_t off  = (b0 + k) & MUSE_SWA_RING_MASK;
-                uint64_t ridx = (uint64_t)off * 2u + hkv;
-                l_K[k][lane] = ((const __global uint32_t *)(lbase + MUSE_SWA_OFF_K_DATA))[ridx * 32u + lane];
-                l_V[k][lane] = ((const __global uint32_t *)(lbase + MUSE_SWA_OFF_V_DATA))[ridx * 32u + lane];
-                if (lane < 4u) {
-                    l_Ksc[k][lane] = ((const __global uint16_t *)(lbase + MUSE_SWA_OFF_K_SCALE))[ridx * 4u + lane];
-                    l_Vsc[k][lane] = ((const __global uint16_t *)(lbase + MUSE_SWA_OFF_V_SCALE))[ridx * 4u + lane];
-                }
+                /* The parts start at a multiple of 16 in the pages, so that 16 keys are in the same page */
+                uint64_t base = window ? (uint64_t)kv + (uint64_t)slot * MUSE_SWA_LAYER_STRIDE
+                                       : ((const __global uint64_t *)kv)[b0 >> MUSE_KV_PAGE_SHIFT] + (uint64_t)slot * MUSE_KV_LAYER_STRIDE;
+                uint32_t row  = ((b0 + k) & (window ? MUSE_SWA_RING_MASK : MUSE_KV_PAGE_MASK)) * 2u + hkv;
+                uint4_t  kw   = ((const __global uint4_t *)base)[row * 8u + d];
+                uint4_t  vw   = ((const __global uint4_t *)(base + (window ? MUSE_SWA_OFF_V_DATA : MUSE_KV_OFF_V_DATA)))[row * 8u + d];
+                float    ks   = f16_to_f32(((const __global uint16_t *)(base + (window ? MUSE_SWA_OFF_K_SCALE : MUSE_KV_OFF_K_SCALE)))[row * 4u + (d >> 1)]);
+                float    vs   = f16_to_f32(((const __global uint16_t *)(base + (window ? MUSE_SWA_OFF_V_SCALE : MUSE_KV_OFF_V_SCALE)))[row * 4u + (d >> 1)]);
+                #pragma unroll
+                for (uint32_t i = 0; i < 4u; i++) { kh[i] = bytes_to_half4(kw[i], ks); vh[i] = bytes_to_half4(vw[i], vs); }
+            }
+            /* The waves are done with the last 16 keys */
+            if (b0 != k_beg) wg_barrier();
+            #pragma unroll
+            for (uint32_t i = 0; i < 4u; i++) {
+                l_K[d][k][i] = kh[i];
+                #pragma unroll
+                for (uint32_t j = 0; j < 4u; j++) l_V[d][i * 4u + j][k] = vh[i][j];
             }
         }
         wg_barrier();
-        #pragma clang loop unroll(disable)
-        for (uint32_t k = 0; k < bn; k++) {
-            uint32_t kv_pos = b0 + k;
-            uint32_t kw = l_K[k][lane];
-            float sk = f16_to_f32(l_Ksc[k][g]);
-            uint32_t vw = l_V[k][lane];
-            float sv = f16_to_f32(l_Vsc[k][g]);
-            float v0 = (float)(int8_t)(vw)       * sv;
-            float v1 = (float)(int8_t)(vw >> 8)  * sv;
-            float v2 = (float)(int8_t)(vw >> 16) * sv;
-            float v3 = (float)(int8_t)(vw >> 24) * sv;
-            ATTN_STEP_TOK_SWA(0u, qq0, qs0, m0, l0, o0a, o0b, o0c, o0d);
-            ATTN_STEP_TOK_SWA(1u, qq1, qs1, m1, l1, o1a, o1b, o1c, o1d);
-            ATTN_STEP_TOK_SWA(2u, qq2, qs2, m2, l2, o2a, o2b, o2c, o2d);
-            ATTN_STEP_TOK_SWA(3u, qq3, qs3, m3, l3, o3a, o3b, o3c, o3d);
-            ATTN_STEP_TOK_SWA(4u, qq4, qs4, m4, l4, o4a, o4b, o4c, o4d);
-            ATTN_STEP_TOK_SWA(5u, qq5, qs5, m5, l5, o5a, o5b, o5c, o5d);
-            ATTN_STEP_TOK_SWA(6u, qq6, qs6, m6, l6, o6a, o6b, o6c, o6d);
-            ATTN_STEP_TOK_SWA(7u, qq7, qs7, m7, l7, o7a, o7b, o7c, o7d);
-        }
-        if (b0 + 16u < k_end) wg_barrier();
-    }
 
-    ATTN_STORE_PART_TOK(0u, m0, l0, o0a, o0b, o0c, o0d);
-    ATTN_STORE_PART_TOK(1u, m1, l1, o1a, o1b, o1c, o1d);
-    ATTN_STORE_PART_TOK(2u, m2, l2, o2a, o2b, o2c, o2d);
-    ATTN_STORE_PART_TOK(3u, m3, l3, o3a, o3b, o3c, o3d);
-    ATTN_STORE_PART_TOK(4u, m4, l4, o4a, o4b, o4c, o4d);
-    ATTN_STORE_PART_TOK(5u, m5, l5, o5a, o5b, o5c, o5d);
-    ATTN_STORE_PART_TOK(6u, m6, l6, o6a, o6b, o6c, o6d);
-    ATTN_STORE_PART_TOK(7u, m7, l7, o7a, o7b, o7c, o7d);
-}
-
-/* All tokens so far, from the pages */
-__kernel void flash_attn_global_splitk_b8(
-    __global const float    *Q,
-    __global const uint64_t *kv_pages,
-    __global float          *part_o,
-    __global float2_t       *part_ml,
-    uint32_t global_idx,
-    uint32_t pos0,
-    uint32_t B,
-    uint32_t n_splits)
-{
-    uint32_t grp  = wg_x();
-    uint32_t hkv  = grp >> 1;
-    uint32_t t0   = wg_y() * 8u;
-    uint32_t sp   = wg_z();
-    if (t0 >= B || sp >= n_splits) return;
-    uint32_t cn   = (B - t0 < 8u) ? (B - t0) : 8u;
-    uint32_t lid  = lid_x(), wave = lid >> 5, lane = lid & 31u, g = lane >> 3;
-    uint32_t h    = grp * 8u + wave;
-
-    uint32_t limit = pos0 + t0 + cn;
-    uint32_t chunk = ((limit + n_splits - 1u) / n_splits + 15u) & ~15u;
-    uint32_t k_beg = sp * chunk;
-    uint32_t k_end = k_beg + chunk;
-    if (k_end > limit) k_end = limit;
-
-    if (k_beg >= limit) {
-        if (lane == 0u) {
-            for (uint32_t ti = 0; ti < cn; ti++) {
-                part_ml[((uint64_t)(t0 + ti) * 32u + h) * n_splits + sp] = (float2_t)(-1e30f, 0.0f);
+        float8_v score = (float8_v)(0.0f); /* of the keys hi16, hi16 + 2, ... for token id16 */
+        #pragma unroll
+        for (uint32_t d = 0; d < 8u; d++)
+            score = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(*(const __local half16_v *)l_K[d][id16], l_Q[wave][d][id16], score);
+        float top = -1e30f;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            uint32_t k = hi16 + (uint32_t)(i * 2), at = b0 + k, pos = pos0 + id16;
+            if (k < bn && at <= pos && (!window || pos - at <= 2047u)) {
+                if (score[i] > top) top = score[i];
+            } else {
+                score[i] = -1e30f;
             }
         }
-        return;
+        float other = swap16_f32(top);
+        if (other > top) top = other;
+        /* A token that sees none of these keys keeps what it has: all weights are 0 then */
+        float now = (top > best) ? top : best, down = fast_expf(best - now), p[8], here = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            p[i] = (score[i] > -1e20f) ? fast_expf(score[i] - now) : 0.0f;
+            here += p[i];
+        }
+        sum  = sum * down + here + swap16_f32(here);
+        best = now;
+        half16_v w = pack_p8_to_half16(p, hi16);
+        #pragma unroll
+        for (uint32_t d = 0; d < 8u; d++) {
+            o[d] *= down;
+            o[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(*(const __local half16_v *)l_V[d][id16], w, o[d]);
+        }
     }
 
-    uint32_t qq0=0,qq1=0,qq2=0,qq3=0,qq4=0,qq5=0,qq6=0,qq7=0;
-    float qs0=0,qs1=0,qs2=0,qs3=0,qs4=0,qs5=0,qs6=0,qs7=0;
-    ATTN_LOAD_Q_TOK(0u, qq0, qs0); ATTN_LOAD_Q_TOK(1u, qq1, qs1);
-    ATTN_LOAD_Q_TOK(2u, qq2, qs2); ATTN_LOAD_Q_TOK(3u, qq3, qs3);
-    ATTN_LOAD_Q_TOK(4u, qq4, qs4); ATTN_LOAD_Q_TOK(5u, qq5, qs5);
-    ATTN_LOAD_Q_TOK(6u, qq6, qs6); ATTN_LOAD_Q_TOK(7u, qq7, qs7);
-
-    float m0=-1e30f,m1=-1e30f,m2=-1e30f,m3=-1e30f,m4=-1e30f,m5=-1e30f,m6=-1e30f,m7=-1e30f;
-    float l0=0,l1=0,l2=0,l3=0,l4=0,l5=0,l6=0,l7=0;
-    float o0a=0,o0b=0,o0c=0,o0d=0, o1a=0,o1b=0,o1c=0,o1d=0;
-    float o2a=0,o2b=0,o2c=0,o2d=0, o3a=0,o3b=0,o3c=0,o3d=0;
-    float o4a=0,o4b=0,o4c=0,o4d=0, o5a=0,o5b=0,o5c=0,o5d=0;
-    float o6a=0,o6b=0,o6c=0,o6d=0, o7a=0,o7b=0,o7c=0,o7d=0;
-
-    __local uint32_t l_K[16][32];
-    __local uint16_t l_Ksc[16][4];
-    __local uint32_t l_V[16][32];
-    __local uint16_t l_Vsc[16][4];
-
-    #pragma clang loop unroll(disable)
-    for (uint32_t b0 = k_beg; b0 < k_end; b0 += 16u) {
-        uint32_t bn = (k_end - b0 < 16u) ? (k_end - b0) : 16u;
-        for (uint32_t pass = 0; pass < 2u; pass++) {
-            uint32_t k = pass * 8u + wave;
-            if (k < bn) {
-                uint32_t kv_pos = b0 + k;
-                uint32_t pg  = kv_pos >> MUSE_KV_PAGE_SHIFT;
-                uint32_t off = kv_pos & MUSE_KV_PAGE_MASK;
-                uint64_t lbase = kv_pages[pg] + (uint64_t)global_idx * MUSE_KV_LAYER_STRIDE;
-                uint64_t ridx  = (uint64_t)off * 2u + hkv;
-                l_K[k][lane] = ((const __global uint32_t *)(lbase + MUSE_KV_OFF_K_DATA))[ridx * 32u + lane];
-                l_V[k][lane] = ((const __global uint32_t *)(lbase + MUSE_KV_OFF_V_DATA))[ridx * 32u + lane];
-                if (lane < 4u) {
-                    l_Ksc[k][lane] = ((const __global uint16_t *)(lbase + MUSE_KV_OFF_K_SCALE))[ridx * 4u + lane];
-                    l_Vsc[k][lane] = ((const __global uint16_t *)(lbase + MUSE_KV_OFF_V_SCALE))[ridx * 4u + lane];
-                }
-            }
-        }
-        wg_barrier();
-        #pragma clang loop unroll(disable)
-        for (uint32_t k = 0; k < bn; k++) {
-            uint32_t kv_pos = b0 + k;
-            uint32_t kw = l_K[k][lane];
-            float sk = f16_to_f32(l_Ksc[k][g]);
-            uint32_t vw = l_V[k][lane];
-            float sv = f16_to_f32(l_Vsc[k][g]);
-            float v0 = (float)(int8_t)(vw)       * sv;
-            float v1 = (float)(int8_t)(vw >> 8)  * sv;
-            float v2 = (float)(int8_t)(vw >> 16) * sv;
-            float v3 = (float)(int8_t)(vw >> 24) * sv;
-            ATTN_STEP_TOK_GLOBAL(0u, qq0, qs0, m0, l0, o0a, o0b, o0c, o0d);
-            ATTN_STEP_TOK_GLOBAL(1u, qq1, qs1, m1, l1, o1a, o1b, o1c, o1d);
-            ATTN_STEP_TOK_GLOBAL(2u, qq2, qs2, m2, l2, o2a, o2b, o2c, o2d);
-            ATTN_STEP_TOK_GLOBAL(3u, qq3, qs3, m3, l3, o3a, o3b, o3c, o3d);
-            ATTN_STEP_TOK_GLOBAL(4u, qq4, qs4, m4, l4, o4a, o4b, o4c, o4d);
-            ATTN_STEP_TOK_GLOBAL(5u, qq5, qs5, m5, l5, o5a, o5b, o5c, o5d);
-            ATTN_STEP_TOK_GLOBAL(6u, qq6, qs6, m6, l6, o6a, o6b, o6c, o6d);
-            ATTN_STEP_TOK_GLOBAL(7u, qq7, qs7, m7, l7, o7a, o7b, o7c, o7d);
-        }
-        if (b0 + 16u < k_end) wg_barrier();
-    }
-
-    ATTN_STORE_PART_TOK(0u, m0, l0, o0a, o0b, o0c, o0d);
-    ATTN_STORE_PART_TOK(1u, m1, l1, o1a, o1b, o1c, o1d);
-    ATTN_STORE_PART_TOK(2u, m2, l2, o2a, o2b, o2c, o2d);
-    ATTN_STORE_PART_TOK(3u, m3, l3, o3a, o3b, o3c, o3d);
-    ATTN_STORE_PART_TOK(4u, m4, l4, o4a, o4b, o4c, o4d);
-    ATTN_STORE_PART_TOK(5u, m5, l5, o5a, o5b, o5c, o5d);
-    ATTN_STORE_PART_TOK(6u, m6, l6, o6a, o6b, o6c, o6d);
-    ATTN_STORE_PART_TOK(7u, m7, l7, o7a, o7b, o7c, o7d);
+    if (id16 >= B) return;
+    uint64_t at = ((uint64_t)id16 * 32u + h) * n_splits + sp;
+    if (hi16 == 0u) part_ml[at] = (float2_t)(best, sum);
+    #pragma unroll
+    for (uint32_t d = 0; d < 8u; d++)
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; i++) part_o[at * 128u + d * 16u + hi16 + i * 2u] = o[d][i];
 }
-
-#undef ATTN_LOAD_Q_TOK
-#undef ATTN_STEP_TOK_GLOBAL
-#undef ATTN_STEP_TOK_SWA
-#undef ATTN_STORE_PART_TOK

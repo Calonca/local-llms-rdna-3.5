@@ -32,7 +32,7 @@ static void usage(const char *name) {
         "  --repeat X        above 1: a penalty for tokens among the last 256 (default 1, off)\n"
         "  --seed N          the same number gives the same choices (default: the time)\n"
         "  --drafter FILE    a small model that guesses the next tokens, for faster writing\n"
-        "  --draft N         how many tokens it guesses at once, 1 to 15 (default 7)\n"
+        "  --draft N         the most tokens it guesses at once, 1 to 15 (default 15)\n"
         "  --kernels FILE    default build/muse_kernels.hsaco\n"
         "  --show-prompt     only print the tokens of the prompt, without loading the model\n", name);
     exit(1);
@@ -49,7 +49,7 @@ int main(int argc, char **argv) {
     const char *files[2], *system = "", *effort = "low", *kernels = "build/muse_kernels.hsaco", *drafter = NULL;
     int n_files = 0;
     bool show_prompt = false, reasoning = false;
-    uint32_t max_tokens = 4096, ctx = 16384, draft = 7;
+    uint32_t max_tokens = 4096, ctx = 16384, draft = 15;
     uint64_t random = (uint64_t)time(NULL);
     muse_sampling s = { .temperature = 1, .top_k = 64, .top_p = 0.95f, .repeat_last = 256 }; /* the first three are from the model file */
     for (int i = 1; i < argc; i++) {

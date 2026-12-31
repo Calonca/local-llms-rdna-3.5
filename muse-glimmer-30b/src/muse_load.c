@@ -49,11 +49,12 @@ static bool find_kernels(muse_engine *e) {
         e->k_many[t][4] = (muse_many){ find_kernel(e, "dense_wmma256_s256_", formats[i].name, &ok), 32 };
         if (formats[i].ffn && !own) e->k_ffn_wide[t] = find_kernel(e, "dense_wmma256_s256_ffn_gu_", formats[i].name, &ok);
     }
-    static const char *attention[ATTN_KINDS] = { "gated_q8", "splitk", "splitk_b8", "prefill_wmma_q8" };
+    static const char *attention[ATTN_KINDS] = { "gated_q8", "splitk", "prefill_wmma_q8" };
     for (int i = 0; i < ATTN_KINDS; i++) {
         e->k_window[i] = find_kernel(e, "flash_attn_swa_", attention[i], &ok);
         e->k_global[i] = find_kernel(e, "flash_attn_global_", attention[i], &ok);
     }
+    e->k_attn_few   = find_kernel(e, "flash_attn_few_wmma", "", &ok);
     e->k_widen      = find_kernel(e, "repack_q8_64_to_256", "", &ok);
     e->k_quant_wide = find_kernel(e, "quant_f16_to_q8_256", "", &ok);
     e->k_embed      = find_kernel(e, "embed_rms_norm_q8", "", &ok);
@@ -62,6 +63,7 @@ static bool find_kernels(muse_engine *e) {
     e->k_add_norm   = find_kernel(e, "post_norm_add_pre_norm_q8", "", &ok);
     e->k_silu_mul   = find_kernel(e, "silu_mul_quant_q8", "", &ok);
     e->k_rough      = find_kernel(e, "lm_head_q1f_top", "", &ok);
+    e->k_rough_many = find_kernel(e, "lm_head_q1f_top_wmma", "", &ok);
     e->k_select     = find_kernel(e, "lm_select_top_pairs", "", &ok);
     e->k_exact[MUSE_T_IQ3_S]   = find_kernel(e, "lm_head_stage2_", "iq3s", &ok);
     e->k_exact[MUSE_T_IQ3_XXS] = find_kernel(e, "lm_head_stage2_", "iq3xxs", &ok);
@@ -288,10 +290,14 @@ static bool load_all(muse_engine *e, const muse_load_opts *opts) {
     e->max_outputs = 1;
     if (opts->drafter_path) {
         if (muse_drafter_open(e, opts->drafter_path) != 0) return false;
-        e->n_draft = opts->n_draft ? opts->n_draft : 7;
+        e->n_draft = opts->n_draft ? opts->n_draft : MUSE_MAX_DRAFT;
         if (e->n_draft > MUSE_MAX_DRAFT) e->n_draft = MUSE_MAX_DRAFT;
+        /* Up to 8 tokens, so 7 guesses, go through the same kernels. More are worth it only if the drafter is sure. */
+        e->least_draft = 5;
+        e->draft_limit = 0.4f;
         e->max_outputs = e->n_draft + 1;
     }
+    if (opts->n_outputs > e->max_outputs) e->max_outputs = opts->n_outputs < MUSE_MAX_BATCH ? opts->n_outputs : MUSE_MAX_BATCH;
     if (!(e->tokens = malloc(e->max_ctx * sizeof(int32_t)))) return false;
 
     if (!(e->t_embd = find_tensor(e, "token_embd.weight", g->n_vocab, e->D)) ||

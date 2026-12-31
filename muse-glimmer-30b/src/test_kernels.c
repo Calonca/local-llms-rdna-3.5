@@ -312,7 +312,7 @@ static void test_attention(int swa, uint32_t pos0, uint32_t tokens) {
     for (size_t h = 0; h < heads; h++) {
         float q[128];
         memcpy(q, Q + h * 128, sizeof(q));
-        if (many || few) round_query(q);
+        if (many) round_query(q);
         attention_cpu(want + h * 128, &s, swa, pos0 + (uint32_t)h / 32, h % 32, q, gate + h * 128);
     }
 
@@ -331,17 +331,16 @@ static void test_attention(int swa, uint32_t pos0, uint32_t tokens) {
         float *sums = gpu_alloc(parts * 128 * sizeof(float)), *weights = gpu_alloc(parts * 2 * sizeof(float));
         memset(sums, 0xFF, parts * 128 * sizeof(float)); /* NaN: parts without keys must not count */
         memset(weights, 0xFF, parts * 2 * sizeof(float));
-        snprintf(name, sizeof(name), few ? "flash_attn_%s_splitk_b8" : "flash_attn_%s_splitk", kind);
-        struct { void *Q, *kv, *sums, *weights; uint32_t layer, pos0, B, splits; } a = { Q, kv, sums, weights, 1, pos0, tokens, splits };
-        if (few) run3(name, 4, (tokens + 7) / 8, splits, 256, &a, sizeof(a));
-        else run3(name, 8, tokens, splits, 128, &a, sizeof(a));
+        snprintf(name, sizeof(name), few ? "flash_attn_few_wmma" : "flash_attn_%s_splitk", kind);
+        struct { void *Q, *kv, *sums, *weights; uint32_t layer, pos0, B, splits, window; } a = { Q, kv, sums, weights, 1, pos0, tokens, splits, (uint32_t)swa };
+        run3(name, 8, few ? 1 : tokens, splits, 128, &a, few ? sizeof(a) : offsetof(__typeof__(a), window));
         struct { void *sums, *weights, *gate, *out; uint32_t B, splits; } r = { sums, weights, gate, out, tokens, splits };
         run("flash_attn_splitk_reduce_gated_q8", 32, tokens, 32, &r, sizeof(r));
         drm_rt_free(&rt, sums); drm_rt_free(&rt, weights);
     }
-    snprintf(label, sizeof(label), "%s, %u at %u", name, tokens, pos0);
+    snprintf(label, sizeof(label), "%s (%s), %u at %u", name, kind, tokens, pos0);
     /* the matrix instruction takes the weights and values as 16-bit floats */
-    check_act64_limit(label, out, want, heads * 128, many ? 0.6 : 0.51);
+    check_act64_limit(label, out, want, heads * 128, many || few ? 0.6 : 0.51);
     check_untouched((const float *)(out + heads * 2), 64 * sizeof(act64) / sizeof(float));
 
     drm_rt_free(&rt, s.ring); drm_rt_free(&rt, s.pages); drm_rt_free(&rt, Q); drm_rt_free(&rt, gate); drm_rt_free(&rt, out);
@@ -615,25 +614,29 @@ static void test_output_layer(uint32_t type, const char *kernel, uint32_t N, uin
     float *value = gpu_alloc((TOKENS + 1) * M * sizeof(float));
     uint32_t *id = gpu_alloc(TOKENS * M * sizeof(uint32_t));
     struct { void *W, *X, *value, *id; uint32_t N, K, B; } a = { W1, X, value, id, N, K, TOKENS };
-    run("lm_head_q1f_top", groups, 1, 256, &a, sizeof(a));
-    double mx = 0;
-    for (uint32_t b = 0; b < TOKENS; b++) {
-        const double *want = rough + (size_t)b * N;
-        double sq = 0;
-        for (uint32_t r = 0; r < N; r++) sq += want[r] * want[r];
-        double rms = sqrt(sq / N);
-        for (uint32_t i = 0; i < M; i++) {
-            uint32_t got = id[b * M + i], first = i, count = 1;
-            if (i >= 4096) { first = 4096 + (i - 4096) / 8 * 256 + i % 8; count = 32; }
-            double best = -INFINITY;
-            for (uint32_t r = first; r < first + count * 8 && r < N; r += 8) best = fmax(best, want[r]);
-            int in_place = got >= first && got < first + count * 8 && (got - first) % 8 == 0 && got < N;
-            double e = in_place ? fmax(fabs(value[b * M + i] - want[got]), fabs(want[got] - best)) / rms : INFINITY;
-            if (!(e <= mx)) mx = e;
+    for (int k = 0; k < 2; k++) {
+        const char *name = k ? "lm_head_q1f_top_wmma" : "lm_head_q1f_top";
+        memset(id, 0xFF, TOKENS * M * sizeof(uint32_t));
+        run(name, groups, 1, 256, &a, sizeof(a));
+        double mx = 0;
+        for (uint32_t b = 0; b < TOKENS; b++) {
+            const double *want = rough + (size_t)b * N;
+            double sq = 0;
+            for (uint32_t r = 0; r < N; r++) sq += want[r] * want[r];
+            double rms = sqrt(sq / N);
+            for (uint32_t i = 0; i < M; i++) {
+                uint32_t got = id[b * M + i], first = i, count = 1;
+                if (i >= 4096) { first = 4096 + (i - 4096) / 8 * 256 + i % 8; count = 32; }
+                double best = -INFINITY;
+                for (uint32_t r = first; r < first + count * 8 && r < N; r += 8) best = fmax(best, want[r]);
+                int in_place = got >= first && got < first + count * 8 && (got - first) % 8 == 0 && got < N;
+                double e = in_place ? fmax(fabs(value[b * M + i] - want[got]), fabs(want[got] - best)) / rms : INFINITY;
+                if (!(e <= mx)) mx = e;
+            }
         }
+        report(name, mx, 3e-3, "error / rms"); /* the mean sizes are 16-bit floats */
+        check_untouched(value + TOKENS * M, M);
     }
-    report("lm_head_q1f_top", mx, 3e-3, "error / rms"); /* the mean sizes are 16-bit floats */
-    check_untouched(value + TOKENS * M, M);
 
     /* 2. the best of these */
     uint32_t *best = gpu_alloc(TOKENS * ROOM * sizeof(uint32_t)), *count = gpu_alloc(TOKENS * sizeof(uint32_t));

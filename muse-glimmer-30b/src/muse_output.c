@@ -35,8 +35,13 @@ void muse_sort_candidates(muse_candidate *c, int n) { qsort(c, (size_t)n, sizeof
 
 void muse_find_candidates(muse_engine *e, uint32_t n_texts) {
     const uint32_t N = e->gguf.n_vocab, D = e->D;
-    struct { const void *W, *X; void *value, *id; uint32_t N, K, n; } rough = { e->output_q1f, e->x, e->rough, e->rough_id, N, D, n_texts };
-    run(e, e->k_rough, (N + 255) / 256, 1, &rough, sizeof(rough));
+    /* k_rough_many takes 16 outputs at once */
+    for (uint32_t t = 0; t < n_texts; t += 16) {
+        const uint32_t n = n_texts - t < 16 ? n_texts - t : 16;
+        struct { const void *W, *X; void *value, *id; uint32_t N, K, n; }
+            rough = { e->output_q1f, e->x + (size_t)t * (D / 64), e->rough + (size_t)t * e->n_rough, e->rough_id + (size_t)t * e->n_rough, N, D, n };
+        run(e, n > 1 ? e->k_rough_many : e->k_rough, (N + 255) / 256, 1, &rough, sizeof(rough));
+    }
     struct { const void *value, *id; void *best, *count; uint32_t M, n, best_n; } select = { e->rough, e->rough_id, e->best, e->n_best, e->n_rough, n_texts, BEST };
     run(e, e->k_select, 1, n_texts, &select, sizeof(select));
     if (e->output) {

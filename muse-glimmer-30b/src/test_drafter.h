@@ -187,6 +187,38 @@ static void drafter_block(const muse_engine *e, const cpu_model *c, int32_t toke
     for (uint32_t t = 0; t < n; t++) cpu_norm(out + t * WIDTH, h + (t + 1) * WIDTH, drafter_floats(-1, "output_norm.weight"), WIDTH, 1e-5f);
 }
 
+/* The rough value that the output layer should have for a token, from the same inputs. text: which of the outputs */
+static double rough_value(const muse_engine *e, uint32_t text, uint32_t id) {
+    const muse_act *x = e->x + (size_t)text * (WIDTH / 64);
+    double sum = 0;
+    for (int g = 0; g < WIDTH / 64; g++) {
+        const muse_blk_q1f *b = &e->output_q1f[(size_t)id * (WIDTH / 256) + g / 4];
+        _Float16 size;
+        memcpy(&size, &b->d[g % 4], 2);
+        int positive = 0;
+        for (int i = 0; i < 64; i++) if (b->bits[g % 4 * 2 + i / 32] >> (i % 32) & 1) positive += x[g].q[i];
+        sum += (double)size * (2.0 * x[g].scale * positive - x[g].sum_x);
+    }
+    return sum;
+}
+
+/* Compares all rough values that the card kept with the CPU's, and looks if each is the highest of its 32 tokens.
+ * Without this, a wrong value would show only if the best token gets lost. */
+static double rough_error(const muse_engine *e, uint32_t text) {
+    static double want[VOCAB];
+    double sq = 0, worst = 0;
+    for (uint32_t t = 0; t < VOCAB; t++) { want[t] = rough_value(e, text, t); sq += want[t] * want[t]; }
+    const double size = sqrt(sq / VOCAB);
+    for (uint32_t i = 0; i < e->n_rough; i++) {
+        const uint32_t first = i < 4096 ? i : 4096 + (i - 4096) / 8 * 256 + i % 8, kept = e->rough_id[text * e->n_rough + i];
+        double best = want[first];
+        for (uint32_t t = first; i >= 4096 && t < first / 256 * 256 + 256 && t < VOCAB; t += 8) best = fmax(best, want[t]);
+        const bool in_place = kept < VOCAB && (i < 4096 ? kept == i : kept / 256 == first / 256 && kept % 8 == i % 8);
+        worst = fmax(worst, in_place ? fmax(fabs(e->rough[text * e->n_rough + i] - want[kept]), best - want[kept]) / size : INFINITY);
+    }
+    return worst;
+}
+
 /* What the drafter keeps of the text, against the outputs of the layers of the model on the CPU, then its
  * calculation for a block, step by step, and at last its choice */
 static void test_drafter_calculation(made_model *m) {
@@ -241,10 +273,14 @@ static void test_drafter_calculation(made_model *m) {
     e->pos = TEXT;
     static float want[GUESSES * WIDTH];
     drafter_block(e, c, 5, TEXT, GUESSES, want);
-    ok = muse_guess(e, 5, GUESSES) == 0;
+    e->draft_limit = 0; /* do not stop early */
+    ok = muse_guess(e, 5, GUESSES) == GUESSES;
     double hidden = 0;
     for (int t = 0; t < GUESSES; t++) hidden = fmax(hidden, difference(e->out + t * WIDTH, want + t * WIDTH, WIDTH));
     report("  its output for a block", ok ? hidden : INFINITY, 0.05, "largest difference");
+    double rough = 0;
+    for (uint32_t t = 0; t < GUESSES; t++) rough = fmax(rough, rough_error(e, t));
+    report("  rough values of its output layer", ok ? rough : INFINITY, 1e-4, "error / rms");
 
     /* The choice, from the exact outputs of the listed tokens. temperature 0 */
     int wrong = 0, changed = 0;
@@ -274,6 +310,19 @@ static void test_drafter_calculation(made_model *m) {
     report("  its guesses", wrong, 0, "wrong");
     report("  guesses that depend on the one before", changed == 0, 0, "none");
 
+    /* It stops before the guess that brings the chance of all of them below the limit, but not too early */
+    double all = 0, used = 1;
+    for (int k = 0; k < MUSE_DRAFT_TOP; k++) all += exp(first[k].logit - first[0].logit);
+    report("  how sure it is", fabs(e->draft[0].sure - 1 / all), 1e-4, "difference");
+    for (int t = 0; t < 4; t++) used *= e->draft[t].sure;
+    int stops = 0;
+    e->least_draft = 0; e->draft_limit = (float)(used * 1.001); stops += muse_guess(e, 5, GUESSES) != 3;
+    e->draft_limit = (float)(used * 0.999); stops += muse_guess(e, 5, GUESSES) < 4;
+    e->draft_limit = 2; e->least_draft = 5; stops += muse_guess(e, 5, GUESSES) != 5;
+    e->least_draft = 0; stops += muse_guess(e, 5, GUESSES) != 0;
+    e->draft_limit = 0;
+    report("  it stops when it is unsure", stops, 0, "wrong");
+
     /* With a temperature, guesses are drawn from the softmax of the same values. Other chances would not
      * spoil the text, but fewer guesses would be right. */
     const float warm = (first[0].logit - first[4].logit) / 2; /* so that several have a chance */
@@ -281,7 +330,7 @@ static void test_drafter_calculation(made_model *m) {
     for (int k = 0; k < MUSE_DRAFT_TOP; k++) total += exp((first[k].logit - first[0].logit) / warm);
     e->sampling = (muse_sampling){ .temperature = warm };
     e->draft_random = 42;
-    ok = muse_guess(e, 5, GUESSES) == 0 && e->draft[0].n == MUSE_DRAFT_TOP;
+    ok = muse_guess(e, 5, GUESSES) == GUESSES && e->draft[0].n == MUSE_DRAFT_TOP;
     for (int k = 0; k < MUSE_DRAFT_TOP && ok; k++) {
         int i = 0;
         while (i < MUSE_DRAFT_TOP && e->draft[0].from[i].id != first[k].id) i++;
@@ -308,7 +357,7 @@ static int known_guess(muse_engine *e, int32_t token, uint32_t n) {
         e->draft[t] = (muse_draft){ .id = id, .n = 1, .from = { { .id = id, .chance = 1 } } };
         e->tokens[p] = id;
     }
-    return 0;
+    return (int)n;
 }
 
 /* Writes up to `to`, always the most likely token */
@@ -319,6 +368,28 @@ static bool write_on(muse_engine *e, int32_t *text, uint32_t from, uint32_t to) 
         if ((text[p] = muse_engine_next(e, &s, &random)) < 0 || muse_engine_read(e, text, p + 1) != (int)p) return false;
     }
     return true;
+}
+
+/* The value of any token after the last one that was read, from the whole matrix */
+static float exact_logit(const muse_engine *e, int32_t id) {
+    static float w[WIDTH];
+    muse_dequant_row(e->t_output->type, e->map + e->gguf.data_offset + e->t_output->offset + (size_t)id * muse_ggml_row_bytes(e->t_output->type, WIDTH), w, WIDTH);
+    return muse_to_logit(e, cpu_dot(w, e->out + (size_t)(e->pos - 1 - e->out_pos) * WIDTH, WIDTH));
+}
+
+/* The list of candidates comes from the rough values. In this model all tokens are almost equally likely, so the
+ * best token can be missing from it. That is right only if other tokens have higher rough values: one of the same
+ * 32 (after the first 4096 tokens only the best of them stays), or as many as the list has. */
+static bool rightly_missing(const muse_engine *e, uint32_t id) {
+    const double mine = rough_value(e, e->pos - 1 - e->out_pos, id), rounding = 1e-4 * fabs(mine);
+    if (id >= 4096) {
+        double best = -INFINITY;
+        for (uint32_t t = id / 256 * 256 + id % 8; t < id / 256 * 256 + 256 && t < VOCAB; t += 8) if (t != id) best = fmax(best, rough_value(e, e->pos - 1 - e->out_pos, t));
+        if (best >= mine - rounding) return true;
+    }
+    uint32_t higher = 0;
+    for (uint32_t t = 0; t < VOCAB; t++) higher += rough_value(e, e->pos - 1 - e->out_pos, t) >= mine - rounding;
+    return higher > 2048;
 }
 
 static void test_ahead_short(void) {
@@ -347,20 +418,22 @@ static void test_ahead_short(void) {
     /* The engine without a drafter reads the same text token by token. Where it would have written another
      * token, the two must be almost equally likely. */
     int other = 0;
-    double gap = 0, spread = 0;
+    double gap = 0, spread = 0, rough = 0;
     ok = muse_engine_read(plain, a, START) == 0;
     for (uint32_t p = START; p < END && ok; p++) {
         muse_candidate list[MUSE_MAX_CANDIDATES];
         const int n = muse_candidates(plain, list);
         int k = 0;
         while (k < n && list[k].id != a[p]) k++;
-        ok = n > 100 && k < n;
+        rough = fmax(rough, rough_error(plain, plain->pos - 1 - plain->out_pos));
+        ok = n > 100 && (k < n || rightly_missing(plain, (uint32_t)a[p]));
         if (!ok) break;
         other += k > 0;
-        gap = fmax(gap, list[0].logit - list[k].logit);
+        gap = fmax(gap, fabs(list[0].logit - (k < n ? list[k].logit : exact_logit(plain, a[p]))));
         spread += (list[0].logit - list[100].logit) / (END - START);
         ok = muse_engine_read(plain, a, p + 1) == (int)p;
     }
+    report("rough values of all tokens", ok ? rough : INFINITY, 1e-4, "error / rms");
     report("every token is the most likely one", ok ? gap / spread : INFINITY, 0.1, "gap / gap to the 100th");
     printf("  %d of %d would be others without a drafter\n", other, END - START);
 
@@ -383,7 +456,8 @@ static void test_ahead_short(void) {
 }
 
 /* Two engines read the same text over the end of a page and of the ring, with different wrong guesses.
- * Afterwards the text must have left the same in both, bit by bit. */
+ * Afterwards the text must have left the same in both, but for the last bits: flash_attn_few_wmma gives hidden keys
+ * the weight 0, but the card still rounds the sums a little differently if their values differ. */
 static void test_ahead_no_trace(void) {
     enum { START = 4094, END = 4100 };
     muse_engine *e[2] = { load_with_drafter(6000, 3), load_with_drafter(6000, 3) };
@@ -426,10 +500,13 @@ static void test_ahead_no_trace(void) {
             }
         }
     }
-    report("  keys and values of the text", differ, 0, "different");
+    /* they have 8 bits, so nearly all stay exactly the same */
+    report("  keys and values of the text", ok ? (double)differ / (4 * LAYERS * (END - START + 1)) : INFINITY, 0.02, "share that differs");
     static float hidden[2][3 * WIDTH];
-    for (int i = 0; i < 2; i++) { ok = ok && muse_guess(e[i], 5, 3) == 0; memcpy(hidden[i], e[i]->out, sizeof(hidden[i])); }
-    report("  what the drafter sees", !ok || memcmp(hidden[0], hidden[1], sizeof(hidden[0])) != 0, 0, "different");
+    for (int i = 0; i < 2; i++) { ok = ok && muse_guess(e[i], 5, 3) == 3; memcpy(hidden[i], e[i]->out, sizeof(hidden[i])); }
+    double most = 0;
+    for (int t = 0; t < 3; t++) most = fmax(most, difference(hidden[0] + t * WIDTH, hidden[1] + t * WIDTH, WIDTH));
+    report("  what the drafter sees", ok ? most : INFINITY, 1e-5, "largest difference");
 
     /* The guesses at the end have overwritten the oldest tokens, whether they were right or not. A text that
      * goes back so far that it needs one of these is read from the start. */

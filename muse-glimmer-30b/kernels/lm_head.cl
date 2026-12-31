@@ -23,6 +23,16 @@ static inline void unpack_q1f_32(uint32_t bits, uint32_t m[8]) {
     m[6] = spread4_to_b01(bits >> 24); m[7] = spread4_to_b01(bits >> 28);
 }
 
+/* The largest value of each half of the wave */
+static inline float half_max(float v) {
+    float t;
+    t = DPP_F32(v, 0x0b1); if (t > v) v = t;
+    t = DPP_F32(v, 0x04e); if (t > v) v = t;
+    t = DPP_F32(v, 0x141); if (t > v) v = t;
+    t = DPP_F32(v, 0x140); if (t > v) v = t;
+    return v;
+}
+
 #define LM_Q1F_STEP_64(IDX, ACC) \
     if ((IDX) < tn) { \
         const __global act_q8_64 *ag = X + (uint64_t)(t0 + (IDX)) * ng + gg; \
@@ -119,6 +129,100 @@ __kernel void lm_head_q1f_top(
 
 #undef LM_Q1F_STEP_64
 #undef LM_Q1F_REDUCE
+
+/* The same for 2 to 16 outputs at once, with the matrix instruction (WMMA). A wave does 16 tokens of the
+ * vocabulary at a time, so it reads the inputs 16 times less often.
+ *   Grid: (ceil(N / 256) * 256, 1, 1), groups of 256 */
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void lm_head_q1f_top_wmma(
+    __global const blk_q1f   *W,
+    __global const act_q8_64 *X,
+    __global float           *out_v,
+    __global uint32_t        *out_id,
+    uint32_t N,
+    uint32_t K,
+    uint32_t B)
+{
+    uint32_t g    = wg_x();
+    uint32_t lid  = lid_x(), wave = __builtin_amdgcn_readfirstlane(lid >> 5), lane = lid & 31u;
+    uint32_t id16 = lane & 15u, hi16 = lane >> 4;
+    uint32_t nb   = K >> 8, ng = K >> 6;
+    uint32_t n_wg = (N + 255u) >> 8;
+    uint32_t M    = (n_wg > 16u) ? (4096u + (n_wg - 16u) * 8u) : (n_wg * 256u);
+
+    float acc[2][8]; /* tokens r * 16 + id16 of this wave, outputs hi16 + 2 * i */
+    #pragma unroll
+    for (uint32_t r = 0; r < 2u; r++)
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; i++) acc[r][i] = 0.0f;
+    /* As above, a wave has every eighth token of the group */
+    uint32_t rows[2] = { g * 256u + id16 * 8u + wave, g * 256u + (16u + id16) * 8u + wave };
+
+    #pragma clang loop unroll(disable)
+    for (uint32_t gg = 0; gg < ng; gg++) {
+        /* 64 inputs of output id16 */
+        uint4_t x[4];
+        float scale = 0.0f, sum = 0.0f;
+        #pragma unroll
+        for (uint32_t c = 0; c < 4u; c++) x[c] = (uint4_t)(0u);
+        if (id16 < B) {
+            const __global act_q8_64 *ag = X + (uint64_t)id16 * ng + gg;
+            scale = ag->scale; sum = ag->sum_x;
+            #pragma unroll
+            for (uint32_t c = 0; c < 4u; c++) x[c] = ((const __global uint4_t *)ag->qs)[c];
+        }
+        #pragma unroll
+        for (uint32_t r = 0; r < 2u; r++) {
+            uint32_t row = rows[r], bits0 = 0u, bits1 = 0u;
+            float dw = 0.0f;
+            if (row < N) {
+                const __global blk_q1f *blk = W + (uint64_t)row * nb + (gg >> 2);
+                uint2_t b = *(const __global uint2_t *)&blk->bits[(gg & 3u) * 2u];
+                bits0 = b.x; bits1 = b.y;
+                dw = f16_to_f32(blk->d[gg & 3u]);
+            }
+            uint32_t m0[8], m1[8];
+            unpack_q1f_32(bits0, m0);
+            unpack_q1f_32(bits1, m1);
+            int8_v v = (int8_v)(0);
+            v = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(int4_v, x[0]), 0, (int4_v)(m0[0], m0[1], m0[2], m0[3]), v, 0);
+            v = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(int4_v, x[1]), 0, (int4_v)(m0[4], m0[5], m0[6], m0[7]), v, 0);
+            v = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(int4_v, x[2]), 0, (int4_v)(m1[0], m1[1], m1[2], m1[3]), v, 0);
+            v = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(1, __builtin_bit_cast(int4_v, x[3]), 0, (int4_v)(m1[4], m1[5], m1[6], m1[7]), v, 0);
+            #pragma unroll
+            for (uint32_t i = 0; i < 8u; i++) {
+                float s0 = readlane_f32(scale, i * 2u), s1 = readlane_f32(scale, i * 2u + 1u);
+                float u0 = readlane_f32(sum, i * 2u),   u1 = readlane_f32(sum, i * 2u + 1u);
+                acc[r][i] += dw * (2.0f * (hi16 ? s1 : s0) * (float)v[i] - (hi16 ? u1 : u0));
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t i = 0; i < 8u; i++) {
+        uint32_t t = hi16 + i * 2u;
+        if (g < 16u) {
+            #pragma unroll
+            for (uint32_t r = 0; r < 2u; r++) {
+                uint32_t row = rows[r];
+                if (t < B && row < N) { out_v[(uint64_t)t * M + row] = acc[r][i]; out_id[(uint64_t)t * M + row] = row; }
+            }
+            continue;
+        }
+        /* The best of the 32, and the first one if two are equal. Each half of the wave has another output. */
+        #pragma unroll
+        for (uint32_t r = 0; r < 2u; r++) if (rows[r] >= N) acc[r][i] = -1e30f;
+        uint32_t r = acc[1][i] > acc[0][i];
+        float v = r ? acc[1][i] : acc[0][i], best = half_max(v);
+        uint32_t here = __builtin_amdgcn_ballot_w32(v == best);
+        uint32_t of_mine = hi16 ? here >> 16 : here & 0xFFFFu;
+        if (t < B && id16 == (uint32_t)__builtin_ctz(of_mine)) {
+            uint64_t oi = (uint64_t)t * M + 4096u + (g - 16u) * 8u + wave;
+            out_v[oi]  = v;
+            out_id[oi] = rows[r];
+        }
+    }
+}
 
 /* Room for the chosen tokens of one text. The list is cut at LM_LIST; the rest is for the tokens that
  * lm_head_stage2_T adds. */

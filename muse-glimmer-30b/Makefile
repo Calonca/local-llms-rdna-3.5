@@ -57,6 +57,10 @@ build/muse_run: src/muse_run.c $(CHAT_SRCS) $(CHAT_HDRS) $(ENGINE_SRCS) $(ENGINE
 build/muse_server: src/muse_server.c $(COMMON)/http.c $(COMMON)/http.h $(CHAT_SRCS) $(CHAT_HDRS) $(ENGINE_SRCS) $(ENGINE_HDRS) | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/muse_server.c $(COMMON)/http.c $(CHAT_SRCS) $(ENGINE_SRCS) -o $@ -lm -ldl -lpthread
 
+# Measures reading and writing, and what the model expects, to compare two builds. See src/bench.c.
+build/bench: src/bench.c src/muse_tok.c $(COMMON)/bpe_tokenizer.c $(INFO_HDRS) $(ENGINE_SRCS) $(ENGINE_HDRS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) src/bench.c src/muse_tok.c $(COMMON)/bpe_tokenizer.c $(ENGINE_SRCS) -o $@ -lm -ldl -lpthread
+
 # Runs the kernels and the engine on the graphics card, without a model file
 test: build/muse_kernels.hsaco verify-spills build/test_kernels build/test_engine
 	build/test_kernels

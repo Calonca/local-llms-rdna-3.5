@@ -13,7 +13,8 @@ typedef struct {
     const char *hsaco_path; /* the compiled kernels */
     uint32_t    max_ctx;    /* most tokens in one conversation. 0: 131072 */
     const char *drafter_path; /* a small model that guesses the next tokens, for faster writing. NULL: none */
-    uint32_t    n_draft;      /* how many it guesses at once, up to 15. 0: 7 */
+    uint32_t    n_draft;      /* the most it guesses at once, up to 15. 0: 15 */
+    uint32_t    n_outputs;    /* for tests: how many tokens at once can have an output. 0: as many as needed */
 } muse_load_opts;
 
 /* Loads the model into graphics memory. Returns NULL, with a message, if that is not possible. */

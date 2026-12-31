@@ -57,22 +57,21 @@ The drafter for this model is Meta's DFlash 2, `dflash-Muse-Glimmer-1.5-30B-INT4
 build/muse_server --drafter dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf
 ```
 
-`build/muse_run` has the same option. `--draft N` sets how many tokens are guessed at once, from 1 to 15. The default is 7.
+`build/muse_run` has the same option. The drafter also says how likely each of its guesses is. If it is unsure, the big model gets only 5 guesses, and up to 15 if it is sure. `--draft N` sets a lower limit than 15.
 
-Writing speed in tokens per second on a Radeon 890M, with `Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf`. Each number is the mean of two runs of 100 tokens after a short prompt:
+Writing speed in tokens per second on a Radeon 890M, with `Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf`, for 96 to 112 tokens after a text of the given length. The values with the drafter and temperature 0 are the middle of two or three runs, the others are from one run:
 
-| Text | Temperature | without | `--draft 4` | `--draft 7` |
+| Text | Tokens before | Temperature | without | with the drafter |
 |---|---|---|---|---|
-| a story | 0 | 10.3 | 14.2 | 13.2 |
-| Python code | 0 | 9.9 | 15.2 | 14.4 |
-| an explanation | 0 | 9.7 | 13.5 | 13.0 |
-| a text in Japanese | 0 | 9.7 | 12.9 | 12.1 |
-| a story | 1 | 10.2 | 11.8 | 11.7 |
-| Python code | 1 | 10.0 | 16.6 | 18.0 |
-| an explanation | 1 | 9.7 | 11.7 | 13.2 |
-| a text in Japanese | 1 | 9.7 | 13.0 | 12.5 |
+| C code | 500 | 0 | 10.4 | 29.1 |
+| technical notes | 500 | 0 | 10.3 | 15.6 |
+| other technical notes | 4,000 | 0 | 9.8 | 27.0 |
+| other technical notes | 12,000 | 0 | 9.2 | 29.6 |
+| C code | 500 | 1 | 10.5 | 23.1 |
+| technical notes | 500 | 1 | 10.1 | 9.5 |
+| other technical notes | 4,000 | 1 | 9.6 | 19.4 |
 
-With `--draft 7`, 19 to 39 of 100 guesses were right. With temperature 1 the runs differ more, because every run writes another text. If few guesses are right, writing can also be slower than without a drafter: another Japanese text with temperature 1 came to 9.4 instead of 10.3.
+The speed depends on the text: the more predictable it is, the more guesses are right. With temperature 1 the runs differ more, because every run writes another text. If few guesses are right, writing can also be slower than without a drafter, as in one row of the table.
 
 - It needs about 2 GB more memory. To start with the smaller model file and a context of 32768 tokens, 12.6 GB have to be free. If there is less, the engine says so and does not start.
 - The server's line about each request also says how many guesses were right. `build/muse_run` prints it at the end.
@@ -81,7 +80,7 @@ With `--draft 7`, 19 to 39 of 100 guesses were right. With temperature 1 the run
 
 Wrong guesses leave nothing behind: what the models stored for them is overwritten by the next tokens. After an answer of more than about 2000 tokens, a conversation may have to be read again a few tokens earlier than without a drafter.
 
-With both model files, the drafter was tried with a question about a text of 4300 tokens, a second question after it, and a tool call. Its speed after long texts was not compared with the one without it.
+With both model files, the drafter was tried with a question about a text of 4300 tokens, a second question after it, and a tool call.
 
 ## Model files
 

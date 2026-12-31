@@ -19,7 +19,11 @@ int muse_read_ahead(muse_engine *e, int32_t token) {
     e->n_ahead = 0;
     e->n_out = 0; /* the drafter uses the same memory for its output */
     e->tokens[e->pos] = token;
-    if (n && (token < 0 || (uint32_t)token >= e->gguf.n_vocab || e->guess(e, token, n) != 0)) return -1;
+    if (n) {
+        const int guessed = token < 0 || (uint32_t)token >= e->gguf.n_vocab ? -1 : e->guess(e, token, n);
+        if (guessed < 0) return -1;
+        n = (uint32_t)guessed;
+    }
     if (muse_forward(e, e->tokens + e->pos, n + 1, e->pos, n + 1) != 0) return -1;
     e->n_ahead = n;
     e->n_drafted += n;
