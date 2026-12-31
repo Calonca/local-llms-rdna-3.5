@@ -10,7 +10,7 @@ CLANG_GPU ?= clang
 LLD_GPU   ?= $(shell command -v ld.lld >/dev/null 2>&1 && echo ld.lld || echo "zig ld.lld")
 READELF   ?= llvm-readelf
 
-KERNEL_SRCS := $(wildcard kernels/*.cl)
+KERNEL_SRCS := $(wildcard kernels/*.cl kernels/*.inc)
 ENGINE_OBJS := build/hsa_rt.o build/drm_rt.o build/bpe_tokenizer.o build/tokenizer.o build/ple_cache.o build/dflash2.o build/output_rows.o \
                build/qwen4_engine.o build/qwen4_engine_cpu.o build/qwen4_engine_load.o \
                build/qwen4_engine_state.o build/qwen4_engine_forward.o build/qwen4_engine_sample.o

@@ -433,6 +433,10 @@ qwen4_engine *qwen4_create(const qwen4_cfg *cfg) {
     FK(indexer_score_pools_paged,    "indexer_score_pools_paged");
     e->K.indexer_score_pools_paged_shared = hsa_rt_find_kernel(&e->hsa, "indexer_score_pools_paged_shared");
     FK(flash_attn_gqa_gated_q8_paged,"flash_attn_gqa_gated_q8_paged");
+    FK(hc_up_prompt_q4f,             "hc_up_prompt_q4f");
+    FK(hc_up_prompt_q8f,             "hc_up_prompt_q8f");
+    FK(gemm_prompt_q4f,              "gemm_prompt_q4f");
+    FK(gemm_prompt_q8f,              "gemm_prompt_q8f");
     FK(gdn_prompt_wmma,              "gdn_prompt_wmma");
     FK(attn_prompt_q16,              "attn_prompt_q16");
     FK(attn_prompt_union,            "attn_prompt_union");
