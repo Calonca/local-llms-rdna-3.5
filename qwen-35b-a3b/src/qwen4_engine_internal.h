@@ -181,6 +181,15 @@ typedef struct {
     int indexer_score_pools_paged;
     int indexer_score_pools_paged_shared;
     int flash_attn_gqa_gated_q8_paged;
+    int moe_sum_prompt;
+    int hc_up_prompt_q4f;
+    int hc_up_prompt_q8f;
+    int gemm_prompt_q4f;
+    int gemm_prompt_q8f;
+    int gdn_prompt_wmma;
+    int attn_prompt_q16;
+    int attn_prompt_union;
+    int flash_attn_prompt_wmma_q8;
     int flash_attn_gqa_splitk_paged;
     int flash_attn_gqa8_b4_splitk_paged;
     int ple_apply_fused;
@@ -191,6 +200,7 @@ typedef struct {
     int moe_dn[16]; /* indexed by q4f_type */
     int moe_gu_wmma[16]; /* RDNA 3.5 WMMA 16x16x16 MoE prefill (B >= 64) */
     int moe_dn_wmma[16];
+    int moe_gu_prompt[16], moe_dn_prompt[16]; /* the same for the IQ formats, faster */
     int shexp_gate_up_silu_q4f;
     int moe_shexp_hc_combine;
     int moe_shexp_hc_combine_rms_q8;
@@ -288,6 +298,7 @@ struct qwen4_engine {
 #define Q4_KV_LAYER_STRIDE  2359296u    /* 2.25 MiB per layer per page (Q8_0 K + Q8_0 V + FP16 idx_k_pool) */
 #define Q4_KV_PAGE_BYTES    (11ULL * Q4_KV_LAYER_STRIDE) /* 25,952,256 B = 24.75 MiB/page (1.55 GiB @ 128k) */
 #define Q4_KV_KEEP_WARM     4u          /* Keep 4 warm pages (8k tok, 80 MiB) on reset */
+#define Q4_POOL_LIST        8208u       /* 16 tokens select at most 16 * 512 different pools, and see at most 5 that are not complete */
 #define Q4_IDX_RAW_RING     512u        /* 512-token ring buffer for idx_k_raw (supports B<=256 prefill) */
 
     /* KV & Indexer caches (11 full-attn layers: 0..9 trunk, 10 = blk.40 MTP) */
@@ -350,6 +361,9 @@ struct qwen4_engine {
     float         *buf_idx_q_r;
     float         *buf_idx_scores;
     int32_t       *buf_sel_cells;
+    void          *buf_q16;        /* [Q4_MIX_TILE, 16, 256] fp16 queries of the prompt attention */
+    void          *buf_pool_list;  /* [Q4_MIX_TILE / 16, Q4_POOL_LIST, 4] selected pools of 16 tokens */
+    uint32_t      *buf_pool_cnt;   /* [Q4_MIX_TILE / 16] */
     float         *buf_router;
     uint32_t      *buf_exp_cnt;
     uint32_t      *buf_router_ep;
@@ -542,11 +556,24 @@ static inline void disp_quant(qwen4_engine *e, void *x, void *out, uint32_t K, u
     hsa_rt_dispatch(&e->hsa, e->K.quant_x_q8, (K >> 6) * 32u, B, 1, 32, 1, 1, 0, &a, sizeof(a), barrier);
 }
 
+/* Dense products of a prompt: 128 x 128 per group. False if the product is too small for that. */
+static inline bool disp_dense_prompt(qwen4_engine *e, void *W, uint8_t fmt, void *X, void *Y, void *inj,
+                                     uint32_t N, uint32_t K, uint32_t B, uint32_t mode, uint32_t y_stride, bool barrier) {
+    int kid = (fmt == 2u) ? e->K.gemm_prompt_q8f : (fmt == 0u) ? e->K.gemm_prompt_q4f : -1;
+    if (kid < 0 || B < 64u || N < 128u || (K & 255u) != 0u || getenv("Q4_NO_PROMPT_GEMM")) return false;
+    struct __attribute__((packed)) {
+        void *W; void *X; void *Y; void *inj; uint32_t N; uint32_t K; uint32_t B; uint32_t mode; uint32_t ys;
+    } a = { W, X, Y, inj, N, K, B, mode, y_stride };
+    hsa_rt_dispatch(&e->hsa, kid, ((N + 127u) >> 7) * 512u, (B + 127u) >> 7, 1, 512, 1, 1, 0, &a, sizeof(a), barrier);
+    return true;
+}
+
 static inline void disp_dense_k2048(qwen4_engine *e, void *W, uint8_t fmt, void *X, void *Y, void *inj,
                                     uint32_t N, uint32_t K, uint32_t B, uint32_t mode, bool barrier) {
     struct __attribute__((packed)) {
         void *W; void *X; void *Y; void *inj; uint32_t N; uint32_t K; uint32_t B; uint32_t mode; uint32_t ys;
     } a = { W, X, Y, inj, N, K, B, mode, N };
+    if (disp_dense_prompt(e, W, fmt, X, Y, inj, N, K, B, mode, N, barrier)) return;
     if (fmt == 2u) {
         /* Lossless Q8F path (v5 UD-IQ4_XS dense + routers/idx/ba/hc_out) */
         if (B >= 16u && (K & 255u) == 0u && e->K.gemm_q8f_wmma >= 0) {
@@ -608,6 +635,15 @@ static inline void disp_hc_down(qwen4_engine *e, void *W, uint8_t fmt, void *X, 
 static inline void disp_hc_up_f32_quant(qwen4_engine *e, void *W_up, uint8_t fmt,
                                         void *lo_f32, void *xn, void *mixed, void *mixed_q8,
                                         uint32_t B, bool barrier) {
+    int kp = (fmt == 2u) ? e->K.hc_up_prompt_q8f : (fmt == 0u) ? e->K.hc_up_prompt_q4f : -1;
+    if (kp >= 0 && B >= 64u && !getenv("Q4_NO_PROMPT_HC")) {
+        disp_quant(e, lo_f32, e->buf_xq8_lo, 256, B, barrier);
+        struct __attribute__((packed)) { void *W; void *lo; void *xn; void *m; void *mq; uint32_t B; } a = {
+            W_up, e->buf_xq8_lo, xn, mixed, mixed_q8, B
+        };
+        hsa_rt_dispatch(&e->hsa, kp, (2048u / 128u) * 512u, (B + 127u) >> 7, 1, 512, 1, 1, 0, &a, sizeof(a), true);
+        return;
+    }
     if (fmt == 2u) {
         struct __attribute__((packed)) { void *W; void *lo; void *xn; void *m; void *mq; uint32_t B; } a = {
             W_up, lo_f32, xn, mixed, mixed_q8, B
@@ -650,6 +686,7 @@ static inline void disp_q4f_k2048(qwen4_engine *e, void *W, void *X, void *Y, vo
 
 static inline void disp_dense_smallk(qwen4_engine *e, void *W, uint8_t fmt, void *X, void *Y,
                                      uint32_t N, uint32_t K, uint32_t B, bool barrier) {
+    if (disp_dense_prompt(e, W, fmt, X, Y, NULL, N, K, B, 0u, N, barrier)) return;
     if (fmt == 2u) {
         if (B >= 16u && (K & 255u) == 0u && e->K.gemm_q8f_wmma >= 0) {
             struct __attribute__((packed)) {

@@ -121,7 +121,24 @@ static void dispatch_full_attn_layer(qwen4_engine *e, int il, uint32_t pos0, uin
      *   - Long context (> 128 KV tokens, B=2..8): 8-wave GQA-8 + B_TILE=4 shared-KV Split-K (8x less KV BW)
      *   - Long context B=1 or B=9..15: 4-wave Split-K saturating all 16 CUs */
     uint32_t eff_lim = use_qsa ? n_sel : total_kv;
-    if (eff_lim <= 128u || B >= 16u) {
+    if (e->kv_paged && B >= 16u && branch_split == 0u && (use_qsa || total_kv <= Q4_KV_PAGE_TOKENS) &&
+        !getenv("Q4_NO_PROMPT_ATTN")) {
+        /* Prompts: 16 tokens share the keys and values that any of them selected */
+        uint32_t tiles = (B + 15u) >> 4;
+        struct __attribute__((packed)) { void *Q; void *q16; uint32_t B; } aq = { e->buf_q_rope, e->buf_q16, B };
+        hsa_rt_dispatch(&e->hsa, e->K.attn_prompt_q16, 4u * 256u, B, 1, 256, 1, 1, 0, &aq, sizeof(aq), true);
+        if (use_qsa) {
+            struct __attribute__((packed)) {
+                void *sel; void *pgs; void *list; void *cnt; uint32_t ai; uint32_t p0; uint32_t B; uint32_t mu;
+            } au = { sel_ptr, e->d_kv_pages, e->buf_pool_list, e->buf_pool_cnt, (uint32_t)ai, pos0, B, Q4_POOL_LIST };
+            hsa_rt_dispatch(&e->hsa, e->K.attn_prompt_union, tiles * 256u, 1, 1, 256, 1, 1, 0, &au, sizeof(au), false);
+        }
+        struct __attribute__((packed)) {
+            void *q16; void *gs; void *pgs; void *list; void *cnt; void *oq; uint32_t ai; uint32_t p0; uint32_t B; uint32_t mu;
+        } af = { e->buf_q16, e->buf_gate_sig, e->d_kv_pages, use_qsa ? e->buf_pool_list : NULL, e->buf_pool_cnt,
+                 e->buf_xq8_mix, (uint32_t)ai, pos0, B, Q4_POOL_LIST };
+        hsa_rt_dispatch(&e->hsa, e->K.flash_attn_prompt_wmma_q8, tiles * 256u, 2, 1, 256, 1, 1, 0, &af, sizeof(af), true);
+    } else if (eff_lim <= 128u || B >= 16u) {
         if (e->kv_paged) {
             struct __attribute__((packed)) {
                 void *Q; void *gs; void *pgs; void *sel; void *oq;
@@ -345,6 +362,9 @@ static void dispatch_ffn_layer(qwen4_engine *e, int il, uint32_t B, void *next_h
 
     /* 4. Fused 64-row/WG MoE GU->Q8 (RDNA 3.5 WMMA for B >= 64) + Fused Shexp GU->Q8 IN PARALLEL */
     uint32_t max_u = (B * 8u < 256u) ? (B * 8u) : 256u;
+    bool prompt_moe  = B >= 64u && !getenv("Q4_NO_PROMPT_MOE");
+    int  gu_prompt   = (prompt_moe && L->gate_up_type < 16u) ? e->K.moe_gu_prompt[L->gate_up_type] : -1;
+    int  dn_prompt   = (prompt_moe && L->down_type    < 16u) ? e->K.moe_dn_prompt[L->down_type]    : -1;
     bool use_wmma_gu = (B >= 64u && L->gate_up_type < 16u && e->K.moe_gu_wmma[L->gate_up_type] >= 0 && !getenv("Q4_NO_MOE_WMMA"));
     bool use_wmma_dn = (B >= 64u && L->down_type    < 16u && e->K.moe_dn_wmma[L->down_type]    >= 0 && !getenv("Q4_NO_MOE_WMMA"));
     if (use_shexp_q8) {
@@ -352,7 +372,9 @@ static void dispatch_ffn_layer(qwen4_engine *e, int il, uint32_t B, void *next_h
             void *Wg; void *Wu; void *Xq8; void *nu; void *ue; void *uc; void *uo; void *ut; void *us; void *mhq8;
         } ag = { L->ffn_gate_exps, L->ffn_up_exps, e->buf_xq8_8k, e->buf_n_uniq, e->buf_u_eid,
                  e->buf_u_cnt, e->buf_u_off, e->buf_u_tidx, e->buf_u_slot, e->buf_xq8_moe };
-        if (use_wmma_gu) {
+        if (gu_prompt >= 0) {
+            hsa_rt_dispatch(&e->hsa, gu_prompt, 4u * 256u, max_u, 1, 256, 1, 1, 0, &ag, sizeof(ag), true);
+        } else if (use_wmma_gu) {
             hsa_rt_dispatch(&e->hsa, e->K.moe_gu_wmma[L->gate_up_type], 8u * 128u, max_u, 1, 128, 1, 1, 0, &ag, sizeof(ag), true);
         } else {
             hsa_rt_dispatch(&e->hsa, e->K.moe_gu[L->gate_up_type], 8u * 256u, max_u, 1, 256, 1, 1, 0, &ag, sizeof(ag), true);
@@ -367,7 +389,9 @@ static void dispatch_ffn_layer(qwen4_engine *e, int il, uint32_t B, void *next_h
             void *Wg; void *Wu; void *Xq8; void *nu; void *ue; void *uc; void *uo; void *ut; void *us; void *mhq8;
         } ag = { L->ffn_gate_exps, L->ffn_up_exps, e->buf_xq8_8k, e->buf_n_uniq, e->buf_u_eid,
                  e->buf_u_cnt, e->buf_u_off, e->buf_u_tidx, e->buf_u_slot, e->buf_xq8_moe };
-        if (use_wmma_gu) {
+        if (gu_prompt >= 0) {
+            hsa_rt_dispatch(&e->hsa, gu_prompt, 4u * 256u, max_u, 1, 256, 1, 1, 0, &ag, sizeof(ag), true);
+        } else if (use_wmma_gu) {
             hsa_rt_dispatch(&e->hsa, e->K.moe_gu_wmma[L->gate_up_type], 8u * 128u, max_u, 1, 128, 1, 1, 0, &ag, sizeof(ag), true);
         } else {
             hsa_rt_dispatch(&e->hsa, e->K.moe_gu[L->gate_up_type], 8u * 256u, max_u, 1, 256, 1, 1, 0, &ag, sizeof(ag), true);
@@ -390,7 +414,9 @@ static void dispatch_ffn_layer(qwen4_engine *e, int il, uint32_t B, void *next_h
             void *Wd; void *mhq8; void *nu; void *ue; void *uc; void *uo; void *us; void *uw; void *mp;
         } ad = { L->ffn_down_exps, e->buf_xq8_moe, e->buf_n_uniq, e->buf_u_eid,
                  e->buf_u_cnt, e->buf_u_off, e->buf_u_slot, e->buf_u_w, e->buf_moe_part };
-        if (use_wmma_dn) {
+        if (dn_prompt >= 0) {
+            hsa_rt_dispatch(&e->hsa, dn_prompt, 16u * 256u, max_u, 1, 256, 1, 1, 0, &ad, sizeof(ad), false);
+        } else if (use_wmma_dn) {
             hsa_rt_dispatch(&e->hsa, e->K.moe_dn_wmma[L->down_type], 32u * 128u, max_u, 1, 128, 1, 1, 0, &ad, sizeof(ad), false);
         } else {
             bool dn_w8 = (L->down_type == Q4F_T_Q2LM || L->down_type == Q4F_T_IQ2_XXS ||
@@ -405,7 +431,13 @@ static void dispatch_ffn_layer(qwen4_engine *e, int il, uint32_t B, void *next_h
     }
 
     /* 7. Fused MoE 8-slot sum + shared expert gated add + HC post-combine (+ optional next-layer RMSNorm+Q8) */
-    if (next_hc_norm_w && e->K.moe_shexp_hc_combine_rms_q8 >= 0) {
+    if (dn_prompt >= 0) { /* its parts are 16-bit floats */
+        struct __attribute__((packed)) {
+            void *mp; void *so; void *sg; void *inj; void *rh; void *nw; void *xn; void *xq8; uint32_t B; float eps;
+        } ac = { e->buf_moe_part, e->buf_shexp_out, e->buf_shexp_gate, e->buf_inject, e->buf_res_hc,
+                 next_hc_norm_w, e->buf_xn, e->buf_xq8_8k, B, e->hdr.rms_eps };
+        hsa_rt_dispatch(&e->hsa, e->K.moe_sum_prompt, B * 256u, 1, 1, 256, 1, 1, 0, &ac, sizeof(ac), true);
+    } else if (next_hc_norm_w && e->K.moe_shexp_hc_combine_rms_q8 >= 0) {
         struct __attribute__((packed)) {
             void *mp; void *so; void *sg; void *inj; void *rh; void *nw; void *xn; void *xq8; uint32_t B; float eps;
         } ac = { e->buf_moe_part, e->buf_shexp_out, e->buf_shexp_gate, e->buf_inject, e->buf_res_hc,
@@ -600,7 +632,15 @@ bool q4e_forward_trunk_batch(qwen4_engine *e,
                              bt, (t0 == 0u) ? n_rep : 0u, commit_all, (t0 == 0u) ? rep_indices : 0u, k_split, branch_split };
                     hsa_rt_dispatch(&e->hsa, e->K.gdn_conv_silu, (8192u / 256u) * 256u, 1, 1, 256, 1, 1, 0, &ac, sizeof(ac), true);
                 }
-                {
+                bool replay = (t0 == 0u && n_rep > 0u);
+                if (commit_all && !replay && branch_split == 0u && !e->ssm_fp16 && bt >= 16u && !getenv("Q4_NO_PROMPT_GDN")) {
+                    /* Prompts: 32 tokens at a time */
+                    struct __attribute__((packed)) {
+                        void *qc; void *qz; void *ba; void *dt; void *sa; void *sn; void *st; void *out_q8; uint32_t B; float eps;
+                    } ag = { e->buf_qkv_conv, e->buf_qkvz, e->buf_ba, L->ssm_dt, L->ssm_a, L->ssm_norm,
+                             e->ssm_state[ri], e->buf_xq8_mix, bt, e->hdr.rms_eps };
+                    hsa_rt_dispatch(&e->hsa, e->K.gdn_prompt_wmma, 32u * 512u, 1, 1, 512, 1, 1, 0, &ag, sizeof(ag), true);
+                } else {
                     /* FUSED gdn_recurrent_fused -> directly outputs act_q8_64 into buf_xq8_mix */
                     struct __attribute__((packed)) {
                         void *qc; void *qz; void *ba; void *dt; void *sa; void *sn; void *st; void *fk;
