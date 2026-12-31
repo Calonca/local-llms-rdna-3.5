@@ -7,7 +7,7 @@ How it works, which formats it supports, and how to add one: [ENGINE.md](ENGINE.
 ## Highlights
 
 - **Bare-metal AMDGPU DRM PM4 compute runtime (`../common/drm_rt.c`)** with HSA fallback (`../common/hsa_rt.c`): allocates directly in the BIOS UMA VRAM carveout (reserving 512 MiB for the desktop compositor) plus GTT system RAM with 1:1 GPU VA mapping.
-- **Zero-spill `gfx1150` OpenCL kernels (`kernels/`)**: WMMA prefill (`B=1024`), fused Hyper-Connection mixers, FP16 GDN recurrence (`256`-thread WG, all 32 heads concurrent), GQA-8 paged flash attention + QSA sparse indexer, and native `IQ1_S`/`IQ1_M`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S` MoE kernels, plus `IQ4_XS` with `Q4_K` in `--v5` files. Every kernel is checked to have `private_segment_fixed_size == 0` (`make verify-spills`).
+- **Zero-spill `gfx1150` OpenCL kernels (`kernels/`)**: WMMA kernels for reading prompts (`B=1024`: attention, DeltaNet state, experts, dense products), fused Hyper-Connection mixers, FP16 GDN recurrence (`256`-thread WG, all 32 heads concurrent), GQA-8 paged flash attention + QSA sparse indexer, and native `IQ1_S`/`IQ1_M`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S` MoE kernels, plus `IQ4_XS` with `Q4_K` in `--v5` files. Every kernel is checked to have `private_segment_fixed_size == 0` (`make verify-spills`).
 - **128K lazy paged KV cache**: 2,048-token quantized pages (`Q8_0` K/V + FP16 pooled indexer keys) with multi-session RAM swap and prefix-cache checkpoints.
 - **Lossless speculative decoding**: native Sagittarius-A DFlash2 parallel block drafter (`src/dflash2.c`, 2-branch tree verification) and 2-stage LM head screening (`Q1F` → about 256 tokens → exact `Q5_K` or `Q6_K`).
 - **Native multimodal vision (`src/qwen4_vision.c`)**: lazy-mmapped Qwen4 27-layer ViT + `qwen3vl_merger` running on CPU AVX-512 BF16 (`_mm512_dpbf16_ps`), with 3D IMROPE (`[11, 11, 10, 0]`) and zero idle RAM (`MADV_DONTNEED` after encode).
@@ -26,7 +26,9 @@ cd qwen-35b-a3b
 make
 ```
 
-This builds `build/qwen4_kernels.hsaco` (and verifies zero register spills), `build/q4pack`, `build/qwen4-server`, and `build/test_engine`. You can also build the kernel microbenchmark with `make build/bench_kernels`.
+This builds `build/qwen4_kernels.hsaco` (and stops if a kernel spills registers), `build/q4pack`, `build/qwen4-server`, and `build/test_engine`. You can also build the kernel microbenchmark with `make build/bench_kernels`.
+
+`make test-kernels` checks the kernels for prompts against an exact calculation. It needs the graphics card, but no model file. `make build/bench_read` builds the program that measures the reading speed.
 
 ## Getting and Packing Weights
 
@@ -153,6 +155,16 @@ Measured on an **AMD Ryzen AI Z2 Extreme** (Radeon 890M `gfx1150`, 24 GB unified
 | Multi-turn coding (25K–36K ctx, writing files, `T=0.7`) | `358–390 tok/s` | `90.3–109.7 tok/s` | `mean=3.98–5.07`, `44–46 ms/step` |
 | Multi-turn coding (20K–40K ctx, short tool calls, `T=0.7`) | `488 tok/s` (21K cold) | `52–68 tok/s` | `mean=1.9–3.2`, `36–47 ms/step` |
 | Vision encode (`512×320` PNG → 160 tokens, CPU AVX-512 BF16) | `~4.5 s` cold (`0 ms` cached) | `53–61 tok/s` | `MADV_DONTNEED` after encode |
+
+Reading a prompt from the start, with the UD-IQ2_XS file packed with `--v5-100-hq`, in tokens per second. "Before" is the same build without the new kernels for prompts, measured in turns with the new ones (1 to 3 runs per text, documents and code):
+
+| Prompt | before | now |
+| --- | --- | --- |
+| 2,000 tokens | 405–467 | 648–716 |
+| 8,000 tokens | 368–390 | 630–698 |
+| 30,000 tokens | 357–363 | 612–622 |
+
+The writing speed is the same as before (40 texts of up to 250 tokens: 1.2 % slower, with an uncertainty of 1.7 %).
 
 Newer and shorter measurements, one run of 300 tokens each, with the default sampling without thinking, in tokens per second:
 
