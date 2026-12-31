@@ -41,7 +41,7 @@ $(filter build/qwen4_engine%,$(ENGINE_OBJS)): build/%.o: src/%.c src/qwen4_engin
 build/qwen4_server.o: src/qwen4_server.c src/qwen4_engine.h src/qwen4_vision.h src/q4f_format.h $(COMMON)/http.h $(COMMON)/json.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/qwen4_vision.o: src/qwen4_vision.c src/qwen4_vision.h src/stb_image.h | build
+build/qwen4_vision.o: src/qwen4_vision.c src/qwen4_vision.h src/q4f_format.h src/stb_image.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/test_engine.o: src/test_engine.c src/qwen4_engine.h src/q4f_format.h | build
@@ -83,8 +83,8 @@ test-http: $(COMMON)/test_http.c $(COMMON)/http.c $(COMMON)/json.c $(COMMON)/htt
 	build/test_http
 
 # Sizes that the engine must refuse, and calculations on the CPU. It needs no graphics card and no model file.
-test-cpu: src/test_cpu.c $(ENGINE_OBJS) | build
-	$(CC) $(CFLAGS) src/test_cpu.c $(ENGINE_OBJS) -o build/test_cpu $(LDFLAGS)
+test-cpu: src/test_cpu.c build/qwen4_vision.o $(ENGINE_OBJS) | build
+	$(CC) $(CFLAGS) src/test_cpu.c build/qwen4_vision.o $(ENGINE_OBJS) -o build/test_cpu $(LDFLAGS)
 	build/test_cpu
 
 clean:

@@ -7,6 +7,17 @@
 #define Q4F_MAGIC   0x31463451u /* "Q4F1" */
 #define Q4F_VERSION 1u
 
+/* Names of the types in GGUF files, for messages */
+static inline const char *ggml_type_name(uint32_t type) {
+    static const char *names[] = {
+        [0] = "F32", [1] = "F16", [2] = "Q4_0", [3] = "Q4_1", [6] = "Q5_0", [7] = "Q5_1", [8] = "Q8_0",
+        [10] = "Q2_K", [11] = "Q3_K", [12] = "Q4_K", [13] = "Q5_K", [14] = "Q6_K", [16] = "IQ2_XXS", [17] = "IQ2_XS",
+        [18] = "IQ3_XXS", [19] = "IQ1_S", [20] = "IQ4_NL", [21] = "IQ3_S", [22] = "IQ2_S", [23] = "IQ4_XS",
+        [29] = "IQ1_M", [30] = "BF16", [39] = "MXFP4",
+    };
+    return type < sizeof(names) / sizeof(names[0]) && names[type] ? names[type] : "an unknown type";
+}
+
 enum q4f_type {
     Q4F_T_F32     = 0,  /* raw float32 */
     Q4F_T_BF16    = 1,  /* raw bfloat16 (uint16_t) */

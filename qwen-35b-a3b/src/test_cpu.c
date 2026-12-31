@@ -1,11 +1,59 @@
 /* Checks that need no graphics card and no model file: sizes that the engine must refuse, the token table
  * formats, and the chances of the sampler. */
 #include "qwen4_engine_internal.h"
+#include "qwen4_vision.h"
 
 static int failed;
 static void check(bool ok, const char *what) {
     printf("%-72s %s\n", what, ok ? "ok" : "WRONG");
     failed |= !ok;
+}
+
+/* A made-up GGUF file: names and types of tensors with 2 dimensions, 128 x 4, and `bytes` empty bytes behind them */
+typedef struct { const char *name; uint32_t type; } tensor;
+static size_t write_gguf(char path[], const tensor *t, uint64_t n, size_t bytes) { /* returns where the tensors begin */
+    static uint8_t b[4096];
+    const uint64_t dims[2] = { 128, 4 };
+    const uint32_t n_dims = 2;
+    size_t p = 24; /* no settings: bytes 16 to 23 stay 0 */
+    memset(b, 0, sizeof(b));
+    memcpy(b, "GGUF\3", 5);
+    memcpy(b + 8, &n, 8);
+    for (uint64_t i = 0; i < n; i++, p += 8) { /* the place of each tensor is 0 */
+        const uint64_t len = strlen(t[i].name);
+        memcpy(b + p, &len, 8); p += 8;
+        memcpy(b + p, t[i].name, len); p += len;
+        memcpy(b + p, &n_dims, 4); p += 4;
+        memcpy(b + p, dims, 16); p += 16;
+        memcpy(b + p, &t[i].type, 4); p += 4;
+    }
+    p = (p + 31) & ~(size_t)31;
+    strcpy(path, "/tmp/test_gguf_XXXXXX");
+    int fd = mkstemp(path);
+    if (fd < 0 || write(fd, b, p) != (ssize_t)p || ftruncate(fd, (off_t)(p + bytes)) != 0) { perror(path); exit(1); }
+    close(fd);
+    return p;
+}
+
+static bool ngram_ok(uint32_t type, uint64_t shift, size_t cut) {
+    char path[32];
+    q4f_header hdr = { .ple_table_rows = 4 };
+    hdr.ple_table_gguf_off = shift + write_gguf(path, &(tensor){ "per_layer_token_embd.weight", type }, 1, 4 * 136 - cut);
+    bool ok = q4e_ngram_table_ok(path, &hdr);
+    unlink(path);
+    return ok;
+}
+
+static bool projector_ok(uint32_t matrix, uint32_t other) {
+    const tensor t[] = { { "v.patch_embd.weight", other }, { "v.patch_embd.weight.1", other }, { "v.patch_embd.bias", other },
+        { "v.position_embd.weight", other }, { "v.post_ln.weight", other }, { "mm.0.weight", matrix }, { "mm.2.weight", matrix },
+        { "v.blk.0.attn_qkv.weight", matrix }, { "v.blk.26.ffn_down.weight", matrix } };
+    char path[32];
+    write_gguf(path, t, sizeof(t) / sizeof(t[0]), 0);
+    q4_vision_ctx *v = q4_vision_create(path);
+    unlink(path);
+    q4_vision_destroy(v);
+    return v != NULL;
 }
 
 int main(void) {
@@ -35,6 +83,16 @@ int main(void) {
           "writing after a failed prompt is refused");
     qwen4_cfg cfg = { .lm_mode = 3 };
     check(qwen4_create(&cfg) == NULL, "an unknown lm_mode is refused");
+
+    check(ngram_ok(8, 0, 0), "an n-gram table in Q8_0 is accepted");
+    check(!ngram_ok(20, 0, 0) && !ngram_ok(30, 0, 0), "n-gram tables in IQ4_NL and BF16 are refused");
+    check(!ngram_ok(8, 32, 0), "an n-gram table at another place than when packing is refused");
+    check(!ngram_ok(8, 0, 1), "an n-gram table that is cut short is refused");
+    check(projector_ok(30, 0), "a vision projector in BF16 and F32 is accepted");
+    check(!projector_ok(1, 0) && !projector_ok(0, 0) && !projector_ok(30, 1), "vision projectors in F16 or only F32 are refused");
+    check(dflash2_type_ok("a matrix", 2, 39) && dflash2_type_ok("a norm", 1, 0), "drafter matrices in MXFP4 and norms in F32 are accepted");
+    check(!dflash2_type_ok("a matrix", 2, 30) && !dflash2_type_ok("a matrix", 2, 0) && !dflash2_type_ok("a norm", 1, 39),
+          "drafter matrices in BF16 or F32 and norms in MXFP4 are refused");
 
     /* IQ4_NL: the low halves of the 16 bytes are weights 0 to 15, the high halves 16 to 31 */
     static uint8_t table[2 * 64 * 18];

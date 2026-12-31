@@ -16,6 +16,7 @@
 typedef struct dflash2_ctx dflash2_ctx;
 
 /* Create and load Sagittarius-A DFlash2 drafter from GGUF (repacks MXFP4 GPU weights into VRAM). */
+bool         dflash2_type_ok(const char *name, uint32_t n_dims, uint32_t type); /* says what is wrong if it is not */
 dflash2_ctx *dflash2_create(hsa_ctx *hsa, const char *gguf_path);
 void         dflash2_destroy(dflash2_ctx *df);
 

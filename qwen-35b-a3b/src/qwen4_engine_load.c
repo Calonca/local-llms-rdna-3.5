@@ -498,6 +498,7 @@ qwen4_engine *qwen4_create(const qwen4_cfg *cfg) {
     if (fd < 0) { perror("open q4f"); return NULL; }
     read_exact(fd, &e->hdr, sizeof(q4f_header), 0);
     if (e->hdr.magic != Q4F_MAGIC) { fprintf(stderr, "Bad q4f magic\n"); close(fd); return NULL; }
+    if (!q4e_ngram_table_ok(cfg->ngram_gguf_path, &e->hdr)) { close(fd); qwen4_destroy(e); return NULL; }
 
     /* Version >= 2 (.q4f v4/v4b): switch all Q3F kernels to byte-interleaved Q3F_v2 (no spread4_to_b04) */
     e->K.gemm_q3f_k2048_2r = -1;

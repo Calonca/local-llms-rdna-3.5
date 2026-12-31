@@ -280,6 +280,54 @@ const char *jstr_or(const jval *v, const char *def) {
     return (v && v->type == J_STR && v->sval) ? v->sval : def;
 }
 
+/* A number as Python writes it: 1.50 becomes 1.5, 1e3 becomes 1000.0, 1e-7 becomes 1e-07 */
+static void append_number(sbuf *b, const jval *v) {
+    if (!memchr(v->raw, '.', v->raw_len) && !memchr(v->raw, 'e', v->raw_len) && !memchr(v->raw, 'E', v->raw_len)) {
+        if (v->nval == 0) sb_putc(b, '0');
+        else sb_append(b, v->raw, v->raw_len);
+        return;
+    }
+    char s[40];
+    for (int digits = 0; digits <= 16; digits++) { /* the shortest text that gives the same number */
+        snprintf(s, sizeof(s), "%.*e", digits, v->nval);
+        if (strtod(s, NULL) == v->nval) break;
+    }
+    char *e = strchr(s, 'e');
+    int exp10 = atoi(e + 1);
+    if (exp10 < -4 || exp10 >= 16) { sb_puts(b, s); return; }
+    int digits = 0;
+    for (char *p = s; p < e; p++) digits += *p >= '0' && *p <= '9';
+    int after = digits - 1 - exp10;
+    sb_printf(b, "%.*f", after > 1 ? after : 1, v->nval);
+}
+
+void sb_append_json(sbuf *b, const jval *v) {
+    switch (v->type) {
+        case J_NULL: sb_puts(b, "null"); break;
+        case J_BOOL: sb_puts(b, v->bval ? "true" : "false"); break;
+        case J_NUM:  append_number(b, v); break;
+        case J_STR:  sb_append_json_str(b, v->sval, v->slen); break;
+        case J_ARR:
+            sb_putc(b, '[');
+            for (size_t i = 0; i < v->count; i++) {
+                if (i > 0) sb_puts(b, ", ");
+                sb_append_json(b, &v->items[i]);
+            }
+            sb_putc(b, ']');
+            break;
+        case J_OBJ:
+            sb_putc(b, '{');
+            for (size_t i = 0; i < v->count; i++) {
+                if (i > 0) sb_puts(b, ", ");
+                sb_append_json_str(b, v->keys[i], strlen(v->keys[i]));
+                sb_puts(b, ": ");
+                sb_append_json(b, &v->items[i]);
+            }
+            sb_putc(b, '}');
+            break;
+    }
+}
+
 /* Return how many leading bytes of buf[0..len-1] form complete UTF-8 sequences */
 size_t utf8_complete_prefix(const unsigned char *s, size_t len) {
     size_t i = 0;
