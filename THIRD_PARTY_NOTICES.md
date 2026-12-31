@@ -8,6 +8,15 @@ This repository includes or derives tables, data layouts, and code from the foll
 
 Lookup grids in `common/iq_tables.h` (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS` grids and sign tables) and GGUF/GGML quantization block definitions (`Q4_K`, `Q5_K`, `Q6_K`, `IQ*`, `MXFP4`) follow the upstream ggml / llama.cpp format and tables. The kernels that unpack these formats, in `common/iq_decode.cl` and the kernel folders of the models, follow the same layouts. The code in `muse-glimmer-30b/src/muse_gguf.c` that turns these formats into floats follows the ggml versions.
 
+These parts were written for this repository after reading files of [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT; paths as in release `b13071`):
+
+- the Qwen engine and its kernels: `src/models/qwen4exp.cpp`, `src/models/delta-net-base.cpp` and `ggml/src/ggml-cpu/ops.cpp`; its vision encoder: `tools/mtmd/models/qwen3vl.cpp`
+- the tokenizers: `src/llama-vocab.cpp`
+- the Muse engine: `src/models/muse-glimmer.cpp`
+- Muse's drafter, `muse-glimmer-30b/src/muse_drafter.c` and `kernels/drafter.cl`: `src/models/dflash.cpp`, `src/models/dflash2.cpp`, `common/speculative.cpp` and `conversion/qwen.py`
+
+Qwen's drafter, `qwen-35b-a3b/src/dflash2.c` and `kernels/k_dflash2.cl`, was written after reading `src/models/dflash2.cpp`, `src/models/dflash.cpp` and `common/speculative.cpp` in [Betelgeuse](https://github.com/Betelgeuse-AI/Betelgeuse), a fork of llama.cpp with the same license and copyright notice (state of 12 December 2026).
+
 ```text
 MIT License
 
@@ -306,6 +315,74 @@ The project has no NOTICE file. It credits [TensorFold](https://github.com/ashha
    See the License for the specific language governing permissions and
    limitations under the License.
 ```
+
+---
+
+## DFlash
+
+The drafters of both engines are DFlash 2 models ([paper on DFlash](https://arxiv.org/abs/2602.06036), [article on DFlash 2](https://inco.ai/blog/dflash2/)). Muse's drafter was compared with `dflash/model.py` in [z-lab/dflash](https://github.com/z-lab/dflash) (MIT License, revision `1a3834c3bcadca24a3b996ef102ec8dd957514a0`) and with `qwen3_dflash2.py` in [vLLM](https://github.com/vllm-project/vllm) (Apache License 2.0). No code was taken from either.
+
+```text
+MIT License
+
+Copyright (c) 2026 Z Lab
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## enigma-labz
+
+The matrix kernels for up to 8 and up to 16 tokens in `muse-glimmer-30b/kernels/q4k_few.cl` use an idea from `muse-glimmer-1.5-30b/lds.patch` in [enigma-labz](https://github.com/jarojarojaro-jaro/enigma-labz) (MIT License, revision `34149341e0ae1bf84d23f3caa7840f413d231e52`): with up to 8 tokens, only half of the sums have to be added up between the waves.
+
+```text
+MIT License
+
+Copyright (c) 2026 jarojarojaro-jaro
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## Methods from papers
+
+- Skipping small inputs in `muse-glimmer-30b/kernels/gemv_decode.cl`: TEAL, [Training-Free Activation Sparsity in Large Language Models](https://arxiv.org/abs/2408.14690).
+- Softmax in steps in the attention kernels: [FlashAttention](https://arxiv.org/abs/2205.14135).
+- Accepting a drafter's guesses so that the chances of the big model stay: [Fast Inference from Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192) and [Accelerating Large Language Model Decoding with Speculative Sampling](https://arxiv.org/abs/2302.01318).
 
 ---
 
