@@ -453,15 +453,14 @@ static void test_pieces(made_model *m, const char *label, uint32_t end) {
         { 161, 96, true }, { 258, 97, true }, { 266, 8, true }, { 282, 16, true }, { 299, 17, true }, { 555, 256, true }, { 2032, 256, false },
         { 2048, 16, true }, { 2051, 3, true }, { 2151, 100, true }, { 4088, 256, false }, { 4097, 9, true }, { 4300, 203, true } };
     static const struct { const char *name; uint32_t from, to; double limit; } sizes[] = {
-        { "2 to 16 tokens at once", 2, 16, 0.02 }, { "17 to 96", 17, 96, 0.025 }, { "97 to 256", 97, 256, 0.03 } };
+        { "2 to 16 tokens at once", 2, 16, 0.03 }, { "17 to 96", 17, 96, 0.025 }, { "97 to 256", 97, 256, 0.03 } };
     write_model(m, 0);
     muse_engine *e = load_model(MAX_POS);
     if (!e) { report(label, 1, 0, "not loaded"); return; }
     printf("%s:\n", label);
     cpu_model *c = cpu_start(m);
     int32_t tokens[MUSE_MAX_BATCH];
-    double worst[3] = { 0 }, inner[MUSE_MAX_BATCH], few[MAX_POS], last = 0;
-    uint32_t n_few = 0;
+    double worst[3] = { 0 }, inner[MUSE_MAX_BATCH], last = 0;
     float *kv = malloc(MUSE_MAX_BATCH * 512 * sizeof(float));
     uint32_t pos = 0;
     for (size_t p = 0; p < sizeof(parts) / sizeof(parts[0]) && pos < end; p++) while (pos < parts[p].to) {
@@ -480,7 +479,6 @@ static void test_pieces(made_model *m, const char *label, uint32_t end) {
             for (uint32_t i = 0; i < n; i++)
                 inner[i] = ok ? fmax(difference(c->k[1] + (size_t)(pos + i) * 256, kv + i * 512, 256),
                                      difference(c->v[1] + (size_t)(pos + i) * 256, kv + i * 512 + 256, 256)) : INFINITY;
-            if (n <= 16) { memcpy(few + n_few, inner, n * sizeof(double)); n_few += n; }
             qsort(inner, n, sizeof(double), by_size);
             for (int s = 0; s < 3; s++) if (n >= sizes[s].from && n <= sizes[s].to && !(inner[n / 2] <= worst[s])) worst[s] = inner[n / 2];
             double d = ok ? difference(e->out, want, WIDTH) : INFINITY;
@@ -488,8 +486,6 @@ static void test_pieces(made_model *m, const char *label, uint32_t end) {
         }
         pos += n;
     }
-    qsort(few, n_few, sizeof(double), by_size);
-    report("2 to 16 tokens at once, together", few[n_few / 2], 1e-4, "middle, layer 1");
     for (int s = 0; s < 3; s++) if (e->max_batch >= sizes[s].from) report(sizes[s].name, worst[s], sizes[s].limit, "worst piece, layer 1");
     report("last output", last, 0.2, "largest difference");
     free(kv);

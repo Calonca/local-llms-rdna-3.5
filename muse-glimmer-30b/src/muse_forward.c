@@ -46,9 +46,7 @@ static void store_kv(muse_engine *e, const muse_layer *L, uint32_t n, uint32_t p
     run(e, e->k_store_kv, 34, n, 1, 64, &a, sizeof(a), true);
 }
 
-/* one_by_one: calculate as for single tokens. ATTN_FEW reads the keys only once for several tokens, but
- * rounds the queries to 8 bits. */
-static void attention(muse_engine *e, const muse_layer *L, uint32_t n, uint32_t pos, bool one_by_one) {
+static void attention(muse_engine *e, const muse_layer *L, uint32_t n, uint32_t pos) {
     const int *k = L->window ? e->k_window : e->k_global;
     void *kv = L->window ? (void *)e->ring : (void *)e->pages;
     uint32_t keys = pos + n;
@@ -62,9 +60,10 @@ static void attention(muse_engine *e, const muse_layer *L, uint32_t n, uint32_t 
     uint32_t parts = (keys + 255) / 256;
     if (parts < 4) parts = 4;
     if (parts > MUSE_MAX_PARTS) parts = MUSE_MAX_PARTS;
-    struct { void *Q, *kv, *o, *ml; uint32_t slot, pos, n, parts; } a = { e->Q, kv, e->part_o, e->part_ml, L->slot, pos, n, parts };
-    if (n > 1 && !one_by_one) run(e, k[ATTN_FEW], 4, (n + 7) / 8, parts, 256, &a, sizeof(a), true);
-    else run(e, k[ATTN_PARTS], 8, n, parts, 128, &a, sizeof(a), true);
+    struct { void *Q, *kv, *o, *ml; uint32_t slot, pos, n, parts, window; }
+        a = { e->Q, kv, e->part_o, e->part_ml, L->slot, pos, n, parts, L->window };
+    if (n > 1) run(e, e->k_attn_few, 8, 1, parts, 128, &a, sizeof(a), true);
+    else run(e, k[ATTN_PARTS], 8, 1, parts, 128, &a, offsetof(__typeof__(a), window), true); /* it has no argument `window` */
     struct { void *o, *ml, *gate, *out; uint32_t n, parts; } j = { e->part_o, e->part_ml, e->gate, e->attn, n, parts };
     run(e, e->k_join_parts, 32, n, 1, 32, &j, sizeof(j), true);
 }
@@ -121,7 +120,7 @@ int muse_forward(muse_engine *e, const int32_t *tokens, uint32_t n, uint32_t pos
         mat(e, &L->v, e->x, e->V, n, false);
         mat(e, &L->gate, e->x, e->gate, n, false);
         store_kv(e, L, n, pos);
-        attention(e, L, n, pos, n_out > 1);
+        attention(e, L, n, pos);
         prepare(e, e->attn, e->q_dim, n);
         mat(e, &L->attn_out, e->attn, e->cur, n, true);
         add_and_norm(e, 0, n, L->post_attn_norm, L->ffn_norm, e->x, NULL);

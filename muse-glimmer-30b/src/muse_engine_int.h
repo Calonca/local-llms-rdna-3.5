@@ -20,8 +20,8 @@ enum {
     MUSE_DRAFT_TOP  = 16,      /* likely tokens per guess */
 };
 
-/* With at most 256 keys, in parts with more; the same for 2 to 16 tokens; for more tokens */
-enum { ATTN_ONE, ATTN_PARTS, ATTN_FEW, ATTN_MANY, ATTN_KINDS };
+/* With at most 256 keys; one token with more keys, in parts; more than 16 tokens */
+enum { ATTN_ONE, ATTN_PARTS, ATTN_MANY, ATTN_KINDS };
 
 /* A kernel for many tokens. A group does `rows` rows. rows = 0: there is none. */
 typedef struct { int k; uint32_t rows; } muse_many;
@@ -73,6 +73,7 @@ struct muse_engine {
     /* Attention, for layers with a window and for the others */
     int k_window[ATTN_KINDS], k_global[ATTN_KINDS];
     int k_embed, k_store_kv, k_join_parts, k_add_norm, k_silu_mul;
+    int k_attn_few; /* 2 to 16 tokens with more keys, for both */
     int k_rough, k_select, k_exact[MUSE_N_TYPES]; /* the output layer */
 
     muse_layer    layers[MUSE_MAX_LAYERS];

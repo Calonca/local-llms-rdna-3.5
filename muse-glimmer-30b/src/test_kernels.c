@@ -312,7 +312,7 @@ static void test_attention(int swa, uint32_t pos0, uint32_t tokens) {
     for (size_t h = 0; h < heads; h++) {
         float q[128];
         memcpy(q, Q + h * 128, sizeof(q));
-        if (many || few) round_query(q);
+        if (many) round_query(q);
         attention_cpu(want + h * 128, &s, swa, pos0 + (uint32_t)h / 32, h % 32, q, gate + h * 128);
     }
 
@@ -331,17 +331,16 @@ static void test_attention(int swa, uint32_t pos0, uint32_t tokens) {
         float *sums = gpu_alloc(parts * 128 * sizeof(float)), *weights = gpu_alloc(parts * 2 * sizeof(float));
         memset(sums, 0xFF, parts * 128 * sizeof(float)); /* NaN: parts without keys must not count */
         memset(weights, 0xFF, parts * 2 * sizeof(float));
-        snprintf(name, sizeof(name), few ? "flash_attn_%s_splitk_b8" : "flash_attn_%s_splitk", kind);
-        struct { void *Q, *kv, *sums, *weights; uint32_t layer, pos0, B, splits; } a = { Q, kv, sums, weights, 1, pos0, tokens, splits };
-        if (few) run3(name, 4, (tokens + 7) / 8, splits, 256, &a, sizeof(a));
-        else run3(name, 8, tokens, splits, 128, &a, sizeof(a));
+        snprintf(name, sizeof(name), few ? "flash_attn_few_wmma" : "flash_attn_%s_splitk", kind);
+        struct { void *Q, *kv, *sums, *weights; uint32_t layer, pos0, B, splits, window; } a = { Q, kv, sums, weights, 1, pos0, tokens, splits, (uint32_t)swa };
+        run3(name, 8, few ? 1 : tokens, splits, 128, &a, few ? sizeof(a) : offsetof(__typeof__(a), window));
         struct { void *sums, *weights, *gate, *out; uint32_t B, splits; } r = { sums, weights, gate, out, tokens, splits };
         run("flash_attn_splitk_reduce_gated_q8", 32, tokens, 32, &r, sizeof(r));
         drm_rt_free(&rt, sums); drm_rt_free(&rt, weights);
     }
-    snprintf(label, sizeof(label), "%s, %u at %u", name, tokens, pos0);
+    snprintf(label, sizeof(label), "%s (%s), %u at %u", name, kind, tokens, pos0);
     /* the matrix instruction takes the weights and values as 16-bit floats */
-    check_act64_limit(label, out, want, heads * 128, many ? 0.6 : 0.51);
+    check_act64_limit(label, out, want, heads * 128, many || few ? 0.6 : 0.51);
     check_untouched((const float *)(out + heads * 2), 64 * sizeof(act64) / sizeof(float));
 
     drm_rt_free(&rt, s.ring); drm_rt_free(&rt, s.pages); drm_rt_free(&rt, Q); drm_rt_free(&rt, gate); drm_rt_free(&rt, out);

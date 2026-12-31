@@ -49,11 +49,12 @@ static bool find_kernels(muse_engine *e) {
         e->k_many[t][4] = (muse_many){ find_kernel(e, "dense_wmma256_s256_", formats[i].name, &ok), 32 };
         if (formats[i].ffn && !own) e->k_ffn_wide[t] = find_kernel(e, "dense_wmma256_s256_ffn_gu_", formats[i].name, &ok);
     }
-    static const char *attention[ATTN_KINDS] = { "gated_q8", "splitk", "splitk_b8", "prefill_wmma_q8" };
+    static const char *attention[ATTN_KINDS] = { "gated_q8", "splitk", "prefill_wmma_q8" };
     for (int i = 0; i < ATTN_KINDS; i++) {
         e->k_window[i] = find_kernel(e, "flash_attn_swa_", attention[i], &ok);
         e->k_global[i] = find_kernel(e, "flash_attn_global_", attention[i], &ok);
     }
+    e->k_attn_few   = find_kernel(e, "flash_attn_few_wmma", "", &ok);
     e->k_widen      = find_kernel(e, "repack_q8_64_to_256", "", &ok);
     e->k_quant_wide = find_kernel(e, "quant_f16_to_q8_256", "", &ok);
     e->k_embed      = find_kernel(e, "embed_rms_norm_q8", "", &ok);

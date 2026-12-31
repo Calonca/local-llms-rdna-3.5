@@ -5,37 +5,28 @@
  * weights times the values as 16-bit floats.
  *   Grid: (2 * 256, ceil(B / 8), 1), groups of 256 */
 
-typedef float    float8_v __attribute__((ext_vector_type(8)));
-typedef half     half16_v __attribute__((ext_vector_type(16)));
-static inline float swap16_f32(float v) {
-    union { float f; uint32_t u; } a; a.f = v;
-    a.u = swap16_u32(a.u);
-    return a.f;
-}
-
-/* Each half of the wave has 8 of the 16 weights, the even or the odd ones. Every lane gets all 16,
- * in order, as 16-bit floats. */
-static inline half16_v pack_p8_to_half16(const float p[8], uint32_t hi16) {
-    uint32_t pk0 = (uint32_t)f32_to_f16(p[0]) | ((uint32_t)f32_to_f16(p[1]) << 16);
-    uint32_t pk1 = (uint32_t)f32_to_f16(p[2]) | ((uint32_t)f32_to_f16(p[3]) << 16);
-    uint32_t pk2 = (uint32_t)f32_to_f16(p[4]) | ((uint32_t)f32_to_f16(p[5]) << 16);
-    uint32_t pk3 = (uint32_t)f32_to_f16(p[6]) | ((uint32_t)f32_to_f16(p[7]) << 16);
-    uint32_t o0 = swap16_u32(pk0), o1 = swap16_u32(pk1);
-    uint32_t o2 = swap16_u32(pk2), o3 = swap16_u32(pk3);
-    uint32_t e0 = hi16 ? o0 : pk0, d0 = hi16 ? pk0 : o0;
-    uint32_t e1 = hi16 ? o1 : pk1, d1 = hi16 ? pk1 : o1;
-    uint32_t e2 = hi16 ? o2 : pk2, d2 = hi16 ? pk2 : o2;
-    uint32_t e3 = hi16 ? o3 : pk3, d3 = hi16 ? pk3 : o3;
-    union { uint32_t u[8]; half16_v h; } out;
-    out.u[0] = (e0 & 0xFFFFu) | ((d0 & 0xFFFFu) << 16);
-    out.u[1] = (e0 >> 16)     | (d0 & 0xFFFF0000u);
-    out.u[2] = (e1 & 0xFFFFu) | ((d1 & 0xFFFFu) << 16);
-    out.u[3] = (e1 >> 16)     | (d1 & 0xFFFF0000u);
-    out.u[4] = (e2 & 0xFFFFu) | ((d2 & 0xFFFFu) << 16);
-    out.u[5] = (e2 >> 16)     | (d2 & 0xFFFF0000u);
-    out.u[6] = (e3 & 0xFFFFu) | ((d3 & 0xFFFFu) << 16);
-    out.u[7] = (e3 >> 16)     | (d3 & 0xFFFF0000u);
-    return out.h;
+/* One head of a query (128 values) as 8-bit numbers. *out_qsc includes the 1 / sqrt(128). */
+static inline uint32_t attn_quant_q4_pack(float4_t q4, float *out_qsc) {
+    float amax = fast_fabsf(q4.x);
+    float a1 = fast_fabsf(q4.y), a2 = fast_fabsf(q4.z), a3 = fast_fabsf(q4.w);
+    if (a1 > amax) amax = a1;
+    if (a2 > amax) amax = a2;
+    if (a3 > amax) amax = a3;
+    amax = wave32_max(amax);
+    float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+    *out_qsc = amax * (0.08838834764831845f / 127.0f); /* includes 1/sqrt(128) */
+    int i0 = (int)(q4.x * inv + (q4.x >= 0.0f ? 0.5f : -0.5f));
+    int i1 = (int)(q4.y * inv + (q4.y >= 0.0f ? 0.5f : -0.5f));
+    int i2 = (int)(q4.z * inv + (q4.z >= 0.0f ? 0.5f : -0.5f));
+    int i3 = (int)(q4.w * inv + (q4.w >= 0.0f ? 0.5f : -0.5f));
+    if (i0 > 127) i0 = 127; else if (i0 < -127) i0 = -127;
+    if (i1 > 127) i1 = 127; else if (i1 < -127) i1 = -127;
+    if (i2 > 127) i2 = 127; else if (i2 < -127) i2 = -127;
+    if (i3 > 127) i3 = 127; else if (i3 < -127) i3 = -127;
+    return ((uint32_t)(uint8_t)(int8_t)i0)
+         | ((uint32_t)(uint8_t)(int8_t)i1 << 8)
+         | ((uint32_t)(uint8_t)(int8_t)i2 << 16)
+         | ((uint32_t)(uint8_t)(int8_t)i3 << 24);
 }
 
 /* Divides 64 values of 16 heads by the sum of the weights, applies the gate and stores them as
