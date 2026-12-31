@@ -63,6 +63,7 @@ static bool find_kernels(muse_engine *e) {
     e->k_add_norm   = find_kernel(e, "post_norm_add_pre_norm_q8", "", &ok);
     e->k_silu_mul   = find_kernel(e, "silu_mul_quant_q8", "", &ok);
     e->k_rough      = find_kernel(e, "lm_head_q1f_top", "", &ok);
+    e->k_rough_many = find_kernel(e, "lm_head_q1f_top_wmma", "", &ok);
     e->k_select     = find_kernel(e, "lm_select_top_pairs", "", &ok);
     e->k_exact[MUSE_T_IQ3_S]   = find_kernel(e, "lm_head_stage2_", "iq3s", &ok);
     e->k_exact[MUSE_T_IQ3_XXS] = find_kernel(e, "lm_head_stage2_", "iq3xxs", &ok);

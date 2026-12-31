@@ -74,7 +74,8 @@ struct muse_engine {
     int k_window[ATTN_KINDS], k_global[ATTN_KINDS];
     int k_embed, k_store_kv, k_join_parts, k_add_norm, k_silu_mul;
     int k_attn_few; /* 2 to 16 tokens with more keys, for both */
-    int k_rough, k_select, k_exact[MUSE_N_TYPES]; /* the output layer */
+    int k_embed, k_store_kv, k_join_parts, k_add_norm, k_silu_mul;
+    int k_rough, k_rough_many, k_select, k_exact[MUSE_N_TYPES]; /* the output layer */
 
     muse_layer    layers[MUSE_MAX_LAYERS];
     float        *output_norm;

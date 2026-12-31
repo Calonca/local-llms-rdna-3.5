@@ -614,25 +614,29 @@ static void test_output_layer(uint32_t type, const char *kernel, uint32_t N, uin
     float *value = gpu_alloc((TOKENS + 1) * M * sizeof(float));
     uint32_t *id = gpu_alloc(TOKENS * M * sizeof(uint32_t));
     struct { void *W, *X, *value, *id; uint32_t N, K, B; } a = { W1, X, value, id, N, K, TOKENS };
-    run("lm_head_q1f_top", groups, 1, 256, &a, sizeof(a));
-    double mx = 0;
-    for (uint32_t b = 0; b < TOKENS; b++) {
-        const double *want = rough + (size_t)b * N;
-        double sq = 0;
-        for (uint32_t r = 0; r < N; r++) sq += want[r] * want[r];
-        double rms = sqrt(sq / N);
-        for (uint32_t i = 0; i < M; i++) {
-            uint32_t got = id[b * M + i], first = i, count = 1;
-            if (i >= 4096) { first = 4096 + (i - 4096) / 8 * 256 + i % 8; count = 32; }
-            double best = -INFINITY;
-            for (uint32_t r = first; r < first + count * 8 && r < N; r += 8) best = fmax(best, want[r]);
-            int in_place = got >= first && got < first + count * 8 && (got - first) % 8 == 0 && got < N;
-            double e = in_place ? fmax(fabs(value[b * M + i] - want[got]), fabs(want[got] - best)) / rms : INFINITY;
-            if (!(e <= mx)) mx = e;
+    for (int k = 0; k < 2; k++) {
+        const char *name = k ? "lm_head_q1f_top_wmma" : "lm_head_q1f_top";
+        memset(id, 0xFF, TOKENS * M * sizeof(uint32_t));
+        run(name, groups, 1, 256, &a, sizeof(a));
+        double mx = 0;
+        for (uint32_t b = 0; b < TOKENS; b++) {
+            const double *want = rough + (size_t)b * N;
+            double sq = 0;
+            for (uint32_t r = 0; r < N; r++) sq += want[r] * want[r];
+            double rms = sqrt(sq / N);
+            for (uint32_t i = 0; i < M; i++) {
+                uint32_t got = id[b * M + i], first = i, count = 1;
+                if (i >= 4096) { first = 4096 + (i - 4096) / 8 * 256 + i % 8; count = 32; }
+                double best = -INFINITY;
+                for (uint32_t r = first; r < first + count * 8 && r < N; r += 8) best = fmax(best, want[r]);
+                int in_place = got >= first && got < first + count * 8 && (got - first) % 8 == 0 && got < N;
+                double e = in_place ? fmax(fabs(value[b * M + i] - want[got]), fabs(want[got] - best)) / rms : INFINITY;
+                if (!(e <= mx)) mx = e;
+            }
         }
+        report(name, mx, 3e-3, "error / rms"); /* the mean sizes are 16-bit floats */
+        check_untouched(value + TOKENS * M, M);
     }
-    report("lm_head_q1f_top", mx, 3e-3, "error / rms"); /* the mean sizes are 16-bit floats */
-    check_untouched(value + TOKENS * M, M);
 
     /* 2. the best of these */
     uint32_t *best = gpu_alloc(TOKENS * ROOM * sizeof(uint32_t)), *count = gpu_alloc(TOKENS * sizeof(uint32_t));
