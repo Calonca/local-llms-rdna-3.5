@@ -103,6 +103,8 @@ Two kernel files of the Qwen engine follow the method of shaders in [shifter-780
 
 Three more ideas come from its documentation (`PERFORMANCE.md`, `docs/qwen4.md`), not from its shaders: tiles of 128 rows and 128 tokens for dense products (`k_gemm_prompt.cl`, `k_gemm_prompt.inc`), and, for the experts (`k_moe_prompt.cl`, `k_moe_prompt.inc`), results as 16-bit floats and one read of the inputs for gate and up.
 
+One kernel of the Muse engine, `muse-glimmer-30b/kernels/attention_few.cl`, multiplies keys and queries as 16-bit floats with the matrix instruction, as `qwen4_qsa_fa.comp` does. The rest of it follows the older kernels of this engine.
+
 The project has no NOTICE file. It credits [TensorFold](https://github.com/ashhart/TensorFold) by Ashley Hart (Apache License 2.0) for the inspiration of its transposed attention.
 
 ```text
