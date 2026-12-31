@@ -66,7 +66,7 @@ SOFTWARE.
 
 ## Mesa RADV
 
-The GFX1150 PM4 compute preamble sequence and AMDGPU DRM compute packet programming in `common/drm_rt.c` follow the public register and PM4 packet sequences established by Mesa RADV.
+The GFX1150 PM4 compute preamble sequence and AMDGPU DRM compute packet programming in `common/drm_rt.c` follow the public register and PM4 packet sequences established by Mesa RADV. The time stamp after each dispatch (`DRM_GPU_TIMES=1`) follows the `RELEASE_MEM` packet in Mesa's `src/amd/common/ac_cmdbuf_cp.c` and `sid.h` (revision `b3653a3d066cef08bcb76fcc885fa2be0efe7934`; Copyright 2011, 2012 Advanced Micro Devices, Inc., Copyright 2024 Valve Corporation; MIT).
 
 ```text
 MIT License
@@ -96,12 +96,14 @@ SOFTWARE.
 
 ## shifter-780m
 
-Two kernel files of the Qwen engine follow the method of shaders in shifter-780m by Chris Austin (Apache License 2.0), written again in OpenCL C for this engine's data layouts:
+Two kernel files of the Qwen engine follow the method of shaders in [shifter-780m](https://github.com/busterwood/shifter-780m) by Chris Austin (Apache License 2.0, revision `bb0a4c4e99933b8c6dbc6f8007a80a5f256cc578`), written again in OpenCL C for this engine's data layouts:
 
 - `qwen-35b-a3b/kernels/k_attention_wmma.cl`: the shared list of selected pools for 16 tokens follows `src/shaders/qwen4_qsa_union.comp`, and the attention over that list follows `src/shaders/qwen4_qsa_fa.comp`.
 - `qwen-35b-a3b/kernels/k_gdn_wmma.cl`: the chunks of 32 tokens and the inverse in blocks of 16 follow `src/shaders/gdn_rec_b.comp`.
 
-The project has no NOTICE file.
+Three more ideas come from its documentation (`PERFORMANCE.md`, `docs/qwen4.md`), not from its shaders: tiles of 128 rows and 128 tokens for dense products (`k_gemm_prompt.cl`, `k_gemm_prompt.inc`), and, for the experts (`k_moe_prompt.cl`, `k_moe_prompt.inc`), results as 16-bit floats and one read of the inputs for gate and up.
+
+The project has no NOTICE file. It credits [TensorFold](https://github.com/ashhart/TensorFold) by Ashley Hart (Apache License 2.0) for the inspiration of its transposed attention.
 
 ```text
                                  Apache License
