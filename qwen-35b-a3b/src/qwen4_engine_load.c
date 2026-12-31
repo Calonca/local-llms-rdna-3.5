@@ -433,6 +433,7 @@ qwen4_engine *qwen4_create(const qwen4_cfg *cfg) {
     FK(indexer_score_pools_paged,    "indexer_score_pools_paged");
     e->K.indexer_score_pools_paged_shared = hsa_rt_find_kernel(&e->hsa, "indexer_score_pools_paged_shared");
     FK(flash_attn_gqa_gated_q8_paged,"flash_attn_gqa_gated_q8_paged");
+    FK(moe_sum_prompt,               "moe_sum_prompt");
     FK(hc_up_prompt_q4f,             "hc_up_prompt_q4f");
     FK(hc_up_prompt_q8f,             "hc_up_prompt_q8f");
     FK(gemm_prompt_q4f,              "gemm_prompt_q4f");
@@ -488,7 +489,16 @@ qwen4_engine *qwen4_create(const qwen4_cfg *cfg) {
     e->K.moe_dn[Q4F_T_IQ3_XXS] = hsa_rt_find_kernel(&e->hsa, "moe_dn_iq3xxs");
     e->K.moe_dn[Q4F_T_IQ3_S]   = hsa_rt_find_kernel(&e->hsa, "moe_dn_iq3s");
 
-    for (int i = 0; i < 16; i++) { e->K.moe_gu_wmma[i] = -1; e->K.moe_dn_wmma[i] = -1; }
+    for (int i = 0; i < 16; i++) { e->K.moe_gu_wmma[i] = -1; e->K.moe_dn_wmma[i] = -1; e->K.moe_gu_prompt[i] = -1; e->K.moe_dn_prompt[i] = -1; }
+    static const struct { uint32_t type; const char *gu, *dn; } prompt_moe[] = {
+        { Q4F_T_IQ2_XXS, "moe_gu_prompt_iq2xxs", "moe_dn_prompt_iq2xxs" }, { Q4F_T_IQ2_XS,  "moe_gu_prompt_iq2xs",  "moe_dn_prompt_iq2xs" },
+        { Q4F_T_IQ2_S,   "moe_gu_prompt_iq2s",   "moe_dn_prompt_iq2s" },   { Q4F_T_IQ3_XXS, "moe_gu_prompt_iq3xxs", "moe_dn_prompt_iq3xxs" },
+        { Q4F_T_IQ3_S,   "moe_gu_prompt_iq3s",   "moe_dn_prompt_iq3s" },
+    };
+    for (size_t i = 0; i < sizeof(prompt_moe) / sizeof(prompt_moe[0]); i++) {
+        e->K.moe_gu_prompt[prompt_moe[i].type] = hsa_rt_find_kernel(&e->hsa, prompt_moe[i].gu);
+        e->K.moe_dn_prompt[prompt_moe[i].type] = hsa_rt_find_kernel(&e->hsa, prompt_moe[i].dn);
+    }
     e->K.moe_gu_wmma[Q4F_T_IQ3_S]   = hsa_rt_find_kernel(&e->hsa, "moe_gu_iq3s_wmma");
     e->K.moe_gu_wmma[Q4F_T_IQ3_XXS] = hsa_rt_find_kernel(&e->hsa, "moe_gu_iq3xxs_wmma");
     e->K.moe_gu_wmma[Q4F_T_IQ2_XXS] = hsa_rt_find_kernel(&e->hsa, "moe_gu_iq2xxs_wmma");

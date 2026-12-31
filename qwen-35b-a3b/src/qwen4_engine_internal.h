@@ -181,6 +181,7 @@ typedef struct {
     int indexer_score_pools_paged;
     int indexer_score_pools_paged_shared;
     int flash_attn_gqa_gated_q8_paged;
+    int moe_sum_prompt;
     int hc_up_prompt_q4f;
     int hc_up_prompt_q8f;
     int gemm_prompt_q4f;
@@ -199,6 +200,7 @@ typedef struct {
     int moe_dn[16]; /* indexed by q4f_type */
     int moe_gu_wmma[16]; /* RDNA 3.5 WMMA 16x16x16 MoE prefill (B >= 64) */
     int moe_dn_wmma[16];
+    int moe_gu_prompt[16], moe_dn_prompt[16]; /* the same for the IQ formats, faster */
     int shexp_gate_up_silu_q4f;
     int moe_shexp_hc_combine;
     int moe_shexp_hc_combine_rms_q8;

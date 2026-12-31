@@ -362,6 +362,9 @@ static void dispatch_ffn_layer(qwen4_engine *e, int il, uint32_t B, void *next_h
 
     /* 4. Fused 64-row/WG MoE GU->Q8 (RDNA 3.5 WMMA for B >= 64) + Fused Shexp GU->Q8 IN PARALLEL */
     uint32_t max_u = (B * 8u < 256u) ? (B * 8u) : 256u;
+    bool prompt_moe  = B >= 64u && !getenv("Q4_NO_PROMPT_MOE");
+    int  gu_prompt   = (prompt_moe && L->gate_up_type < 16u) ? e->K.moe_gu_prompt[L->gate_up_type] : -1;
+    int  dn_prompt   = (prompt_moe && L->down_type    < 16u) ? e->K.moe_dn_prompt[L->down_type]    : -1;
     bool use_wmma_gu = (B >= 64u && L->gate_up_type < 16u && e->K.moe_gu_wmma[L->gate_up_type] >= 0 && !getenv("Q4_NO_MOE_WMMA"));
     bool use_wmma_dn = (B >= 64u && L->down_type    < 16u && e->K.moe_dn_wmma[L->down_type]    >= 0 && !getenv("Q4_NO_MOE_WMMA"));
     if (use_shexp_q8) {
@@ -369,7 +372,9 @@ static void dispatch_ffn_layer(qwen4_engine *e, int il, uint32_t B, void *next_h
             void *Wg; void *Wu; void *Xq8; void *nu; void *ue; void *uc; void *uo; void *ut; void *us; void *mhq8;
         } ag = { L->ffn_gate_exps, L->ffn_up_exps, e->buf_xq8_8k, e->buf_n_uniq, e->buf_u_eid,
                  e->buf_u_cnt, e->buf_u_off, e->buf_u_tidx, e->buf_u_slot, e->buf_xq8_moe };
-        if (use_wmma_gu) {
+        if (gu_prompt >= 0) {
+            hsa_rt_dispatch(&e->hsa, gu_prompt, 4u * 256u, max_u, 1, 256, 1, 1, 0, &ag, sizeof(ag), true);
+        } else if (use_wmma_gu) {
             hsa_rt_dispatch(&e->hsa, e->K.moe_gu_wmma[L->gate_up_type], 8u * 128u, max_u, 1, 128, 1, 1, 0, &ag, sizeof(ag), true);
         } else {
             hsa_rt_dispatch(&e->hsa, e->K.moe_gu[L->gate_up_type], 8u * 256u, max_u, 1, 256, 1, 1, 0, &ag, sizeof(ag), true);
@@ -384,7 +389,9 @@ static void dispatch_ffn_layer(qwen4_engine *e, int il, uint32_t B, void *next_h
             void *Wg; void *Wu; void *Xq8; void *nu; void *ue; void *uc; void *uo; void *ut; void *us; void *mhq8;
         } ag = { L->ffn_gate_exps, L->ffn_up_exps, e->buf_xq8_8k, e->buf_n_uniq, e->buf_u_eid,
                  e->buf_u_cnt, e->buf_u_off, e->buf_u_tidx, e->buf_u_slot, e->buf_xq8_moe };
-        if (use_wmma_gu) {
+        if (gu_prompt >= 0) {
+            hsa_rt_dispatch(&e->hsa, gu_prompt, 4u * 256u, max_u, 1, 256, 1, 1, 0, &ag, sizeof(ag), true);
+        } else if (use_wmma_gu) {
             hsa_rt_dispatch(&e->hsa, e->K.moe_gu_wmma[L->gate_up_type], 8u * 128u, max_u, 1, 128, 1, 1, 0, &ag, sizeof(ag), true);
         } else {
             hsa_rt_dispatch(&e->hsa, e->K.moe_gu[L->gate_up_type], 8u * 256u, max_u, 1, 256, 1, 1, 0, &ag, sizeof(ag), true);
@@ -407,7 +414,9 @@ static void dispatch_ffn_layer(qwen4_engine *e, int il, uint32_t B, void *next_h
             void *Wd; void *mhq8; void *nu; void *ue; void *uc; void *uo; void *us; void *uw; void *mp;
         } ad = { L->ffn_down_exps, e->buf_xq8_moe, e->buf_n_uniq, e->buf_u_eid,
                  e->buf_u_cnt, e->buf_u_off, e->buf_u_slot, e->buf_u_w, e->buf_moe_part };
-        if (use_wmma_dn) {
+        if (dn_prompt >= 0) {
+            hsa_rt_dispatch(&e->hsa, dn_prompt, 16u * 256u, max_u, 1, 256, 1, 1, 0, &ad, sizeof(ad), false);
+        } else if (use_wmma_dn) {
             hsa_rt_dispatch(&e->hsa, e->K.moe_dn_wmma[L->down_type], 32u * 128u, max_u, 1, 128, 1, 1, 0, &ad, sizeof(ad), false);
         } else {
             bool dn_w8 = (L->down_type == Q4F_T_Q2LM || L->down_type == Q4F_T_IQ2_XXS ||
@@ -422,7 +431,13 @@ static void dispatch_ffn_layer(qwen4_engine *e, int il, uint32_t B, void *next_h
     }
 
     /* 7. Fused MoE 8-slot sum + shared expert gated add + HC post-combine (+ optional next-layer RMSNorm+Q8) */
-    if (next_hc_norm_w && e->K.moe_shexp_hc_combine_rms_q8 >= 0) {
+    if (dn_prompt >= 0) { /* its parts are 16-bit floats */
+        struct __attribute__((packed)) {
+            void *mp; void *so; void *sg; void *inj; void *rh; void *nw; void *xn; void *xq8; uint32_t B; float eps;
+        } ac = { e->buf_moe_part, e->buf_shexp_out, e->buf_shexp_gate, e->buf_inject, e->buf_res_hc,
+                 next_hc_norm_w, e->buf_xn, e->buf_xq8_8k, B, e->hdr.rms_eps };
+        hsa_rt_dispatch(&e->hsa, e->K.moe_sum_prompt, B * 256u, 1, 1, 256, 1, 1, 0, &ac, sizeof(ac), true);
+    } else if (next_hc_norm_w && e->K.moe_shexp_hc_combine_rms_q8 >= 0) {
         struct __attribute__((packed)) {
             void *mp; void *so; void *sg; void *inj; void *rh; void *nw; void *xn; void *xq8; uint32_t B; float eps;
         } ac = { e->buf_moe_part, e->buf_shexp_out, e->buf_shexp_gate, e->buf_inject, e->buf_res_hc,

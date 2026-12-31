@@ -16,5 +16,6 @@
 #include "k_moe_router.cl"
 #include "k_moe_iq.cl"
 #include "k_moe_wmma_indirect.cl"
+#include "k_moe_prompt.cl"
 #include "k_lm_head.cl"
 #include "k_dflash2.cl"
