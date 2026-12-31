@@ -599,8 +599,9 @@ void drm_rt_sync(hsa_ctx *ctx) {
         submit_ib_range(d, d->ib_start, d->ib_pos);
     }
     wait_last_fence(d, target_seq);
-    d->ib_start    = 0;
-    d->ib_pos      = 0;
+    /* The GPU may still read the padding after the fence, so a short submission must not be written over at once */
+    if (d->ib_pos > DRM_IB_DWORDS / 16u) d->ib_pos = 0;
+    d->ib_start    = d->ib_pos;
     d->karg_pos    = 0;
     d->ib_last_kid = -1;
     d->ib_last_wgx = d->ib_last_wgy = d->ib_last_wgz = 0;
