@@ -702,6 +702,7 @@ static inline void disp_rms_quant(qwen4_engine *e, void *x, void *w, void *y, vo
 void     q4e_fast_copy_from_gpu(void *dst, const void *src, size_t n);
 size_t   q4e_read_mem_available_bytes(void);
 bool     q4e_gguf_find_tensor(const uint8_t *m, size_t sz, const char *target_name, uint32_t *type, uint64_t *file_off);
+bool     q4e_ngram_table_ok(const char *path, const q4f_header *hdr); /* says what is wrong if it is not */
 void     q4e_dequant_tok_embd_row(const qwen4_engine *e, int32_t id, float *dst2048);
 void     q4e_cpu_score_lm_cands(const qwen4_engine *e, const float *x_batch, uint32_t B);
 

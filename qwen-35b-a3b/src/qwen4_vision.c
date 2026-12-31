@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "qwen4_vision.h"
+#include "q4f_format.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -207,6 +208,15 @@ q4_vision_ctx *q4_vision_create(const char *mmproj_gguf_path) {
     for (uint64_t i = 0; i < n_tensors; i++) {
         const char *nm = tis[i].name;
         const void *ptr = base + tis[i].off;
+        const size_t len = strlen(nm);
+        const bool mat = len > 7 && strcmp(nm + len - 7, ".weight") == 0 &&
+                         (strncmp(nm, "mm.", 3) == 0 || strstr(nm, ".attn_") || strstr(nm, ".ffn_"));
+        const uint32_t want = mat ? 30u : 0u; /* the large matrices in BF16, the rest in F32 */
+        if (tis[i].type != want) {
+            fprintf(stderr, "[q4-vision] %s in %s is %s (ggml type %u), but the engine reads only %s there\n",
+                    nm, mmproj_gguf_path, ggml_type_name(tis[i].type), tis[i].type, ggml_type_name(want));
+            free(tis); q4_vision_destroy(v); return NULL;
+        }
         if      (strcmp(nm, "v.patch_embd.weight")   == 0) v->patch_w0  = (const float *)ptr;
         else if (strcmp(nm, "v.patch_embd.weight.1") == 0) v->patch_w1  = (const float *)ptr;
         else if (strcmp(nm, "v.patch_embd.bias")     == 0) v->patch_b   = (const float *)ptr;

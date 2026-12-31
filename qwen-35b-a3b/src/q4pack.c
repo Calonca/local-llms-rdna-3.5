@@ -976,13 +976,22 @@ int main(int argc, char **argv) {
         else skip_val(&r2, vt);
     }
     uint64_t ple_rows = 0, ple_rel_off = 0;
+    uint32_t ple_type = 0;
     for (uint64_t i = 0; i < nt2; i++) {
         char nm[128]; r_str(&r2, nm, sizeof(nm));
         uint32_t nd = r_u32(&r2);
         uint64_t d0 = r_u64(&r2), d1 = (nd > 1 ? r_u64(&r2) : 1);
         for (uint32_t j = 2; j < nd; j++) (void)r_u64(&r2);
-        (void)r_u32(&r2); ple_rel_off = r_u64(&r2);
+        uint32_t type = r_u32(&r2); uint64_t off = r_u64(&r2);
+        if (strcmp(nm, "per_layer_token_embd.weight") != 0) continue;
+        ple_type = type; ple_rel_off = off;
         ple_rows = d1; (void)d0;
+    }
+    if (ple_rows == 0) { fprintf(stderr, "q4pack: %s has no n-gram table (per_layer_token_embd.weight)\n", p_s2); return 1; }
+    if (ple_type != 8u) {
+        fprintf(stderr, "q4pack: the n-gram table in %s is %s (ggml type %u), but the engine reads only Q8_0 (type 8)\n",
+                p_s2, ggml_type_name(ple_type), ple_type);
+        return 1;
     }
     uint64_t s2_data_off = ((r2.pos + align2 - 1) / align2) * align2 + ple_rel_off;
     close(fd2);

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "dflash2.h"
+#include "q4f_format.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -208,6 +209,14 @@ static void bind_df2_tensor(dflash2_ctx *df, const char *name, void *ptr) {
     else if (strcmp(sub, "ffn_down.weight") == 0)       L->ffn_down       = ptr;
 }
 
+bool dflash2_type_ok(const char *name, uint32_t n_dims, uint32_t type) {
+    const uint32_t want = n_dims == 2u ? 39u : 0u; /* all matrices in MXFP4, the rest in F32 */
+    if (type == want) return true;
+    fprintf(stderr, "[dflash2] %s is %s (ggml type %u), but the engine reads only %s there\n",
+            name, ggml_type_name(type), type, ggml_type_name(want));
+    return false;
+}
+
 dflash2_ctx *dflash2_create(hsa_ctx *hsa, const char *gguf_path) {
     int fd = open(gguf_path, O_RDONLY);
     if (fd < 0) { perror("open dflash2 gguf"); return NULL; }
@@ -316,6 +325,9 @@ dflash2_ctx *dflash2_create(hsa_ctx *hsa, const char *gguf_path) {
         }
         tinfos[i].type = rd32(map, &o);
         tinfos[i].off  = rd64(map, &o);
+        if (!dflash2_type_ok(tinfos[i].name, tinfos[i].nd, tinfos[i].type)) {
+            free(tinfos); munmap((void *)map, fsz); close(fd); free(df); return NULL;
+        }
 
         bool cpu_sel = (strcmp(tinfos[i].name, "selector_predecessor.weight") == 0 ||
                         strcmp(tinfos[i].name, "selector_successor.weight") == 0);
@@ -328,12 +340,9 @@ dflash2_ctx *dflash2_create(hsa_ctx *hsa, const char *gguf_path) {
             for (uint32_t d = 0; d < tinfos[i].nd; d++) ne *= tinfos[i].dims[d];
             if (tinfos[i].type == 0u) { /* F32 */
                 tinfos[i].gpu_bytes = (size_t)ne * 4u;
-            } else if (tinfos[i].type == 39u) { /* MXFP4 -> blk_mxfp4_64 (36 B / 64 elems) */
-                uint32_t K = tinfos[i].dims[0], N = (tinfos[i].nd > 1) ? tinfos[i].dims[1] : 1u;
+            } else { /* MXFP4 -> blk_mxfp4_64 (36 B / 64 elems) */
+                uint32_t K = tinfos[i].dims[0], N = tinfos[i].dims[1];
                 tinfos[i].gpu_bytes = (size_t)N * (K / 64u) * 36u;
-            } else {
-                fprintf(stderr, "[dflash2] Unsupported tensor type %u for %s\n", tinfos[i].type, tinfos[i].name);
-                free(tinfos); munmap((void *)map, fsz); close(fd); free(df); return NULL;
             }
             tinfos[i].slab_off = slab_bytes;
             slab_bytes += (tinfos[i].gpu_bytes + 255ULL) & ~255ULL;

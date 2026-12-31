@@ -294,6 +294,27 @@ bool q4e_gguf_find_tensor(const uint8_t *m, size_t sz, const char *target_name, 
     return found;
 }
 
+bool q4e_ngram_table_ok(const char *path, const q4f_header *hdr) {
+    int fd = open(path, O_RDONLY);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0) { perror(path); if (fd >= 0) close(fd); return false; }
+    size_t sz = (size_t)st.st_size;
+    void *map = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    uint32_t type = 0;
+    uint64_t off = 0;
+    bool found = map != MAP_FAILED && q4e_gguf_find_tensor(map, sz, "per_layer_token_embd.weight", &type, &off);
+    if (map != MAP_FAILED) munmap(map, sz);
+    if (!found) fprintf(stderr, "[qwen4] FATAL: %s has no n-gram table (per_layer_token_embd.weight)\n", path);
+    else if (type != 8u)
+        fprintf(stderr, "[qwen4] FATAL: the n-gram table in %s is %s (ggml type %u), but the engine reads only Q8_0 (type 8)\n",
+                path, ggml_type_name(type), type);
+    else if (off != hdr->ple_table_gguf_off || off > sz || (sz - off) / 136u < hdr->ple_table_rows) /* 128 values in Q8_0 */
+        fprintf(stderr, "[qwen4] FATAL: the n-gram table in %s is cut short, or not the one that the .q4f file was packed with\n", path);
+    else return true;
+    return false;
+}
+
 void q4e_dequant_tok_embd_row(const qwen4_engine *e, int32_t id, float *dst2048) {
     if (id < 0 || (uint32_t)id >= e->hdr.n_vocab) id = 0;
     const uint8_t *raw = e->tok_embd_raw;
