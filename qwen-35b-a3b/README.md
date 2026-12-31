@@ -36,10 +36,10 @@ Download the GGUF model files into a directory of your choice (shown below as `<
    - `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf` from [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
    - `UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf` from [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
 2. **PLE n-gram table** and vision projector from `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`:
-   - `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`. Part `00002-of-00002` of the Unsloth file is the same file, byte for byte.
-   - Optional vision projector: `mmproj-Qwen4-35B-A3B-BF16.gguf`
+   - `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` (21,760,487,616 bytes), for both base models. Part `00002-of-00002` of UD-IQ2_XS does not work: it has the table in IQ4_NL (11,520,258,240 bytes), and the engine reads only Q8_0.
+   - Optional vision projector: `mmproj-Qwen4-35B-A3B-BF16.gguf`. The engine does not read projectors in F16 or F32.
 3. **Optional DFlash2 speculative drafter**:
-   - `Qwen4-35B-A3B-DFlash2-MXFP4.gguf`
+   - `Qwen4-35B-A3B-DFlash2-MXFP4.gguf` (221,253,280 bytes) from [`ponzles/Qwen4-35B-A3B-DFlash2-FP4-GGUF`](https://huggingface.co/ponzles/Qwen4-35B-A3B-DFlash2-FP4-GGUF), under the Apache License 2.0. Tested with revision `996857f`; the file is the same since 5 December 2026. The engine reads only this format, not BF16 or NVFP4.
 
 Pack the shard1 GGUF into the static `.q4f` layout (exact IQ MoE + `Q8F`/`Q4F` dense trunk, ~11 GiB):
 
@@ -143,7 +143,7 @@ Q4_DFLASH=<MODEL_DIR>/Qwen4-35B-A3B-DFlash2-MXFP4.gguf \
 
 ## Measured Performance
 
-Measured on an **AMD Ryzen AI Z2 Extreme** (Radeon 890M `gfx1150`, 24 GB unified LPDDR5X, Linux DRM PM4) with `qwen4-35b-gsq-iq2s-100.q4f` (`~11 GiB`, exact GSQ-RCO IQ MoE, packed with `hc_attn_up` and `hc_ffn_up` still in 4 bits) + DFlash2 (`--draft 7`, `Q4_DF_TREE=2`).:
+Measured on an **AMD Ryzen AI Z2 Extreme** (Radeon 890M `gfx1150`, 24 GB unified LPDDR5X, Linux DRM PM4) with `qwen4-35b-gsq-iq2s-100.q4f` (`~11 GiB`, exact GSQ-RCO IQ MoE, packed with `hc_attn_up` and `hc_ffn_up` still in 4 bits) + DFlash2 (`--draft 7`, `Q4_DF_TREE=2`):
 
 | Workload | Prefill | Decode | Notes |
 | --- | --- | --- | --- |
