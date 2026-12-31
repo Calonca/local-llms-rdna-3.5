@@ -16,8 +16,10 @@
  * The result has rows 2i + half and columns r, which is also the form of the second factor after packing. */
 
 typedef float float8_g __attribute__((ext_vector_type(8)));
-#define GDN_FENCE() __asm__ __volatile__("" ::: "memory")
 #define GMUL(A, B, ACC) __builtin_amdgcn_wmma_f32_16x16x16_f16_w32((A), (B), (ACC))
+/* ACC += A B, done here. Without OPAQUE some compilers (clang 22) load the factors of many products first, and run
+ * out of registers. */
+#define GADD(A, B, ACC) do { (ACC) = GMUL((A), (B), (ACC)); OPAQUE(ACC); } while (0)
 
 static inline half16_v gdn_pack(float8_g x, uint32_t hi16) {
     float p[8];
@@ -75,14 +77,15 @@ void gdn_prompt_wmma(
     #define L_KT (l_s + 2)             /* decayed keys: [16-token block][key dim][token] */
 
     /* This wave's part of S: rows wr * 32 + mi * 16 + 2i + hi16, columns wc * 32 + nj * 16 + id16 */
-    __global float *Sp = ssm_state + (uint64_t)h * 16384u + (wr * 32u + ((lid0 >> 4) & 1u)) * 128u + wc * 32u + (lid0 & 15u);
+    #define S_AT(L) (ssm_state + (uint64_t)h * 16384u + (wr * 32u + (((L) >> 4) & 1u)) * 128u + wc * 32u + ((L) & 15u))
+    const __global float *S_in = S_AT(lid0);
     float8_g S[2][2];
     #pragma unroll
     for (uint32_t mi = 0; mi < 2u; mi++)
         #pragma unroll
         for (uint32_t nj = 0; nj < 2u; nj++)
             #pragma unroll
-            for (uint32_t i = 0; i < 8u; i++) S[mi][nj][i] = Sp[(mi * 16u + i * 2u) * 128u + nj * 16u];
+            for (uint32_t i = 0; i < 8u; i++) S[mi][nj][i] = S_in[(mi * 16u + i * 2u) * 128u + nj * 16u];
 
     const float dt_h = ssm_dt[h], a_h = ssm_a[h] * 1.4426950408889634f;
 
@@ -133,7 +136,7 @@ void gdn_prompt_wmma(
             float sum = 0.0f;
             #pragma clang loop unroll(disable)
             for (uint32_t s = 0; s < 32u; s++) sum += (s <= lane) ? l_g[s] : 0.0f;
-            GDN_FENCE();
+            IN_ORDER();
             l_red[0][lane & 15u][lane >> 4][0] = sum;
         }
         wg_barrier();
@@ -166,6 +169,7 @@ void gdn_prompt_wmma(
                 for (uint32_t mi = 0; mi < 2u; mi++)
                     #pragma unroll
                     for (uint32_t nj = 0; nj < 2u; nj++) {
+                        IN_ORDER();
                         half16_v c = gdn_pack(S[mi][nj], hi16);
                         if (hi16 == 0u) l_s[(wr & 1u) * 2u + mi][wc * 32u + nj * 16u + id16] = c;
                     }
@@ -173,9 +177,10 @@ void gdn_prompt_wmma(
             wg_barrier();
             #pragma unroll
             for (uint32_t d = 0; d < 4u; d++) {
+                IN_ORDER();
                 half16_v a = l_kq[wr >> 1][hs * 4u + d][(wr & 1u) * 16u + id16];
-                Y[0] = GMUL(a, l_s[d][wc * 32u + id16], Y[0]);
-                Y[1] = GMUL(a, l_s[d][wc * 32u + 16u + id16], Y[1]);
+                GADD(a, l_s[d][wc * 32u + id16], Y[0]);
+                GADD(a, l_s[d][wc * 32u + 16u + id16], Y[1]);
             }
         }
         wg_barrier();
@@ -260,12 +265,14 @@ void gdn_prompt_wmma(
             }
             #pragma unroll
             for (uint32_t s = 0; s < 2u; s++) {
+                IN_ORDER();
                 half16_v d0 = L_D[s][wc * 32u + id16], d1 = L_D[s][wc * 32u + 16u + id16];
                 #pragma unroll
                 for (uint32_t mi = 0; mi < 2u; mi++) {
+                    IN_ORDER();
                     half16_v k = L_KT[s][wr * 32u + mi * 16u + id16];
-                    S[mi][0] = GMUL(k, d0, S[mi][0]);
-                    S[mi][1] = GMUL(k, d1, S[mi][1]);
+                    GADD(k, d0, S[mi][0]);
+                    GADD(k, d1, S[mi][1]);
                 }
             }
         }
@@ -279,12 +286,14 @@ void gdn_prompt_wmma(
             }
             #pragma unroll
             for (uint32_t s = 0; s < 2u; s++) {
+                IN_ORDER();
                 half16_v a = l_m[s][(wr & 1u) * 16u + id16];
-                Y[0] = GMUL(a, L_D[s][wc * 32u + id16], Y[0]);
-                Y[1] = GMUL(a, L_D[s][wc * 32u + 16u + id16], Y[1]);
+                GADD(a, L_D[s][wc * 32u + id16], Y[0]);
+                GADD(a, L_D[s][wc * 32u + 16u + id16], Y[1]);
             }
             #pragma unroll
             for (uint32_t i = 0; i < 8u; i++) {
+                IN_ORDER();
                 float s = half_wave_sum(Y[0][i] * Y[0][i] + Y[1][i] * Y[1][i]);
                 if (id16 == 0u) l_red[wr & 1u][i * 2u + hi16][wc][0] = s;
             }
@@ -298,6 +307,7 @@ void gdn_prompt_wmma(
             nw[0] = ssm_norm[wc * 32u + id16]; nw[1] = ssm_norm[wc * 32u + 16u + id16];
             #pragma unroll
             for (uint32_t i = 0; i < 8u; i++) {
+                IN_ORDER();
                 __local float *rp = &l_red[wr & 1u][i * 2u + hi16][0][0];
                 float inv = fast_rsqrtf((rp[0] + rp[2] + rp[4] + rp[6]) * (1.0f / 128.0f) + eps);
                 uint32_t t = (wr & 1u) * 16u + hi16 + i * 2u, tv = (t < nt) ? t : 0u;
@@ -306,6 +316,7 @@ void gdn_prompt_wmma(
                 Y[1][i] *= inv * nw[1] * fast_sigmoid(zp[16]);
                 amax[i] = half_wave_max(__builtin_elementwise_max(fast_fabsf(Y[0][i]), fast_fabsf(Y[1][i])));
                 sum[i]  = half_wave_sum(Y[0][i] + Y[1][i]);
+                OPAQUE(amax[i]); OPAQUE(sum[i]);
             }
         }
         wg_barrier(); /* all have read the first sums */
@@ -341,12 +352,15 @@ void gdn_prompt_wmma(
         if (t0 + 32u < B) wg_barrier();
     }
 
+    OPAQUE(lid0); /* so that the address is not kept in registers over the loop */
+    __global float *S_out = S_AT(lid0);
     #pragma unroll
     for (uint32_t mi = 0; mi < 2u; mi++)
         #pragma unroll
         for (uint32_t nj = 0; nj < 2u; nj++)
             #pragma unroll
-            for (uint32_t i = 0; i < 8u; i++) Sp[(mi * 16u + i * 2u) * 128u + nj * 16u] = S[mi][nj][i];
+            for (uint32_t i = 0; i < 8u; i++) S_out[(mi * 16u + i * 2u) * 128u + nj * 16u] = S[mi][nj][i];
+    #undef S_AT
     #undef L_D
     #undef L_KT
 }
