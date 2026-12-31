@@ -121,7 +121,24 @@ static void dispatch_full_attn_layer(qwen4_engine *e, int il, uint32_t pos0, uin
      *   - Long context (> 128 KV tokens, B=2..8): 8-wave GQA-8 + B_TILE=4 shared-KV Split-K (8x less KV BW)
      *   - Long context B=1 or B=9..15: 4-wave Split-K saturating all 16 CUs */
     uint32_t eff_lim = use_qsa ? n_sel : total_kv;
-    if (eff_lim <= 128u || B >= 16u) {
+    if (e->kv_paged && B >= 16u && branch_split == 0u && (use_qsa || total_kv <= Q4_KV_PAGE_TOKENS) &&
+        !getenv("Q4_NO_PROMPT_ATTN")) {
+        /* Prompts: 16 tokens share the keys and values that any of them selected */
+        uint32_t tiles = (B + 15u) >> 4;
+        struct __attribute__((packed)) { void *Q; void *q16; uint32_t B; } aq = { e->buf_q_rope, e->buf_q16, B };
+        hsa_rt_dispatch(&e->hsa, e->K.attn_prompt_q16, 4u * 256u, B, 1, 256, 1, 1, 0, &aq, sizeof(aq), true);
+        if (use_qsa) {
+            struct __attribute__((packed)) {
+                void *sel; void *pgs; void *list; void *cnt; uint32_t ai; uint32_t p0; uint32_t B; uint32_t mu;
+            } au = { sel_ptr, e->d_kv_pages, e->buf_pool_list, e->buf_pool_cnt, (uint32_t)ai, pos0, B, Q4_POOL_LIST };
+            hsa_rt_dispatch(&e->hsa, e->K.attn_prompt_union, tiles * 256u, 1, 1, 256, 1, 1, 0, &au, sizeof(au), false);
+        }
+        struct __attribute__((packed)) {
+            void *q16; void *gs; void *pgs; void *list; void *cnt; void *oq; uint32_t ai; uint32_t p0; uint32_t B; uint32_t mu;
+        } af = { e->buf_q16, e->buf_gate_sig, e->d_kv_pages, use_qsa ? e->buf_pool_list : NULL, e->buf_pool_cnt,
+                 e->buf_xq8_mix, (uint32_t)ai, pos0, B, Q4_POOL_LIST };
+        hsa_rt_dispatch(&e->hsa, e->K.flash_attn_prompt_wmma_q8, tiles * 256u, 2, 1, 256, 1, 1, 0, &af, sizeof(af), true);
+    } else if (eff_lim <= 128u || B >= 16u) {
         if (e->kv_paged) {
             struct __attribute__((packed)) {
                 void *Q; void *gs; void *pgs; void *sel; void *oq;

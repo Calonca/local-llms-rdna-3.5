@@ -181,6 +181,9 @@ typedef struct {
     int indexer_score_pools_paged;
     int indexer_score_pools_paged_shared;
     int flash_attn_gqa_gated_q8_paged;
+    int attn_prompt_q16;
+    int attn_prompt_union;
+    int flash_attn_prompt_wmma_q8;
     int flash_attn_gqa_splitk_paged;
     int flash_attn_gqa8_b4_splitk_paged;
     int ple_apply_fused;
@@ -288,6 +291,7 @@ struct qwen4_engine {
 #define Q4_KV_LAYER_STRIDE  2359296u    /* 2.25 MiB per layer per page (Q8_0 K + Q8_0 V + FP16 idx_k_pool) */
 #define Q4_KV_PAGE_BYTES    (11ULL * Q4_KV_LAYER_STRIDE) /* 25,952,256 B = 24.75 MiB/page (1.55 GiB @ 128k) */
 #define Q4_KV_KEEP_WARM     4u          /* Keep 4 warm pages (8k tok, 80 MiB) on reset */
+#define Q4_POOL_LIST        8208u       /* 16 tokens select at most 16 * 512 different pools, and see at most 5 that are not complete */
 #define Q4_IDX_RAW_RING     512u        /* 512-token ring buffer for idx_k_raw (supports B<=256 prefill) */
 
     /* KV & Indexer caches (11 full-attn layers: 0..9 trunk, 10 = blk.40 MTP) */
@@ -350,6 +354,9 @@ struct qwen4_engine {
     float         *buf_idx_q_r;
     float         *buf_idx_scores;
     int32_t       *buf_sel_cells;
+    void          *buf_q16;        /* [Q4_MIX_TILE, 16, 256] fp16 queries of the prompt attention */
+    void          *buf_pool_list;  /* [Q4_MIX_TILE / 16, Q4_POOL_LIST, 4] selected pools of 16 tokens */
+    uint32_t      *buf_pool_cnt;   /* [Q4_MIX_TILE / 16] */
     float         *buf_router;
     uint32_t      *buf_exp_cnt;
     uint32_t      *buf_router_ep;

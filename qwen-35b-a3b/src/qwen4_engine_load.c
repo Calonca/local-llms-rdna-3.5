@@ -433,6 +433,9 @@ qwen4_engine *qwen4_create(const qwen4_cfg *cfg) {
     FK(indexer_score_pools_paged,    "indexer_score_pools_paged");
     e->K.indexer_score_pools_paged_shared = hsa_rt_find_kernel(&e->hsa, "indexer_score_pools_paged_shared");
     FK(flash_attn_gqa_gated_q8_paged,"flash_attn_gqa_gated_q8_paged");
+    FK(attn_prompt_q16,              "attn_prompt_q16");
+    FK(attn_prompt_union,            "attn_prompt_union");
+    FK(flash_attn_prompt_wmma_q8,    "flash_attn_prompt_wmma_q8");
     FK(flash_attn_gqa_splitk_paged,  "flash_attn_gqa_splitk_paged");
     e->K.flash_attn_gqa8_b4_splitk_paged = hsa_rt_find_kernel(&e->hsa, "flash_attn_gqa8_b4_splitk_paged");
     FK(shexp_gate_up_silu_q8_q4f,    "shexp_gate_up_silu_q8_q4f");
@@ -820,6 +823,9 @@ qwen4_engine *qwen4_create(const qwen4_cfg *cfg) {
     e->buf_idx_q_r    = AD(Q4_MIX_TILE * 512 * 4);
     e->buf_idx_scores = AD((size_t)Q4_MIX_TILE * (e->max_ctx / 4) * 4);
     e->buf_sel_cells  = AD(Q4_MIX_TILE * 2064 * 4);
+    e->buf_q16        = AD(Q4_MIX_TILE * 4096 * 2);
+    e->buf_pool_list  = AD(Q4_MIX_TILE / 16 * (size_t)Q4_POOL_LIST * 16);
+    e->buf_pool_cnt   = AD(Q4_MIX_TILE / 16 * 4);
     e->buf_router     = AD(Q4_PREFILL_BATCH * 256 * 4);
     e->buf_exp_cnt    = AD(256 * 4);
     memset(e->buf_exp_cnt, 0, 256 * 4);
