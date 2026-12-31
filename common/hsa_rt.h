@@ -94,5 +94,7 @@ void  drm_rt_flush(hsa_ctx *ctx);
 uint64_t drm_rt_flush_handle(hsa_ctx *ctx);
 void  drm_rt_wait_handle(hsa_ctx *ctx, uint64_t handle);
 void  drm_rt_sync(hsa_ctx *ctx);
+/* With DRM_GPU_TIMES=1: prints and clears the GPU time per kernel (title, kernel, groups, N, K, calls, ms) */
+void  drm_rt_print_times(hsa_ctx *ctx, const char *title);
 
 #endif /* Q4F_HSA_RT_H */

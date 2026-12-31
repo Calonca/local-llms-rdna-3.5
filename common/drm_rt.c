@@ -61,6 +61,13 @@ typedef struct drm_rt_state {
     bool      has_pending_fence;
     bool      full_l2_barrier; /* Q4_DRM_L2_BARRIER=1 forces L2 WB+INV on every GPU barrier */
 
+    /* DRM_GPU_TIMES=1: the end time of every dispatch, without extra waits */
+    drm_bo_t  bo_ts;
+    uint32_t  ts_n;
+    struct { int kid; uint32_t gx, n, k; } *ts_what;    /* kid -1: start of a submission */
+    struct { int kid; uint32_t gx, n, k, count; uint64_t ticks; } *ts_sum;
+    int       ts_n_sum;
+
     /* All active BOs (user + internal) tracked for clean shutdown & free */
     drm_bo_t  bos[DRM_MAX_BOS];
     int       n_bos;
@@ -124,6 +131,54 @@ static inline void emit_write_fence64(uint32_t *ib, uint32_t *p, uint64_t dst_va
     ib[(*p)++] = (uint32_t)(dst_va >> 32);
     ib[(*p)++] = (uint32_t)(val & 0xFFFFFFFFu);
     ib[(*p)++] = (uint32_t)(val >> 32);
+}
+
+/* Writes the 100 MHz GPU clock once all earlier dispatches have ended (RELEASE_MEM, BOTTOM_OF_PIPE_TS, as Mesa does) */
+#define DRM_TS_SLOTS 32768u
+#define DRM_TS_SUMS  512
+static void emit_timestamp(drm_rt_state *d, int kid, uint32_t gx, uint32_t n, uint32_t k) {
+    if (!d->ts_what || d->ts_n >= DRM_TS_SLOTS) return;
+    uint32_t *ib = d->ib_ptr, *p = &d->ib_pos;
+    uint64_t va = d->bo_ts.va + 8ULL * d->ts_n;
+    d->ts_what[d->ts_n].kid = kid; d->ts_what[d->ts_n].gx = gx;
+    d->ts_what[d->ts_n].n = n;     d->ts_what[d->ts_n].k = k;
+    d->ts_n++;
+    ib[(*p)++] = PKT3(0x49, 7);
+    ib[(*p)++] = 0x28u | (5u << 8);
+    ib[(*p)++] = (3u << 29) | (3u << 24);
+    ib[(*p)++] = (uint32_t)va;
+    ib[(*p)++] = (uint32_t)(va >> 32);
+    ib[(*p)++] = 0u; ib[(*p)++] = 0u; ib[(*p)++] = 0u;
+}
+
+/* Called when the GPU is idle. A dispatch gets the time from the end of the one before it to its own end. */
+static void collect_timestamps(drm_rt_state *d) {
+    const volatile uint64_t *ts = (const volatile uint64_t *)d->bo_ts.cpu;
+    for (uint32_t i = 1; i < d->ts_n; i++) {
+        if (d->ts_what[i].kid < 0 || ts[i] < ts[i - 1]) continue;
+        int j = 0;
+        while (j < d->ts_n_sum && (d->ts_sum[j].kid != d->ts_what[i].kid || d->ts_sum[j].gx != d->ts_what[i].gx ||
+                                   d->ts_sum[j].n != d->ts_what[i].n || d->ts_sum[j].k != d->ts_what[i].k)) j++;
+        if (j == DRM_TS_SUMS) continue;
+        if (j == d->ts_n_sum) {
+            d->ts_sum[j].kid = d->ts_what[i].kid; d->ts_sum[j].gx = d->ts_what[i].gx;
+            d->ts_sum[j].n = d->ts_what[i].n;     d->ts_sum[j].k = d->ts_what[i].k;
+            d->ts_n_sum++;
+        }
+        d->ts_sum[j].count++;
+        d->ts_sum[j].ticks += ts[i] - ts[i - 1];
+    }
+    d->ts_n = 0;
+}
+
+void drm_rt_print_times(hsa_ctx *ctx, const char *title) {
+    drm_rt_state *d = (drm_rt_state *)ctx->drm;
+    if (!d || !d->ts_what) return;
+    for (int j = 0; j < d->ts_n_sum; j++)
+        fprintf(stderr, "[gpu-time] %s\t%s\t%u\t%u\t%u\t%u\t%.3f\n", title, ctx->kernels[d->ts_sum[j].kid].name,
+                d->ts_sum[j].gx, d->ts_sum[j].n, d->ts_sum[j].k, d->ts_sum[j].count, d->ts_sum[j].ticks * 1e-5);
+    d->ts_n_sum = 0;
+    memset(d->ts_sum, 0, DRM_TS_SUMS * sizeof(*d->ts_sum));
 }
 
 static inline void emit_nop_pad8(uint32_t *ib, uint32_t *p) {
@@ -374,6 +429,11 @@ int drm_rt_init(hsa_ctx *ctx) {
     *d->fence_ptr = 0ULL;
     d->fence_seq  = 0ULL;
 
+    if (getenv("DRM_GPU_TIMES") && bo_alloc_1to1(rfd, 8u * DRM_TS_SLOTS, AMDGPU_GEM_DOMAIN_GTT, fl_ka, vm_ka, &d->bo_ts) == 0) {
+        d->ts_what = calloc(DRM_TS_SLOTS, sizeof(*d->ts_what));
+        d->ts_sum  = calloc(DRM_TS_SUMS, sizeof(*d->ts_sum));
+    }
+
     ctx->drm = d;
     ctx->need_sys_acq = true;
     return 0;
@@ -385,6 +445,9 @@ void drm_rt_shutdown(hsa_ctx *ctx) {
     wait_last_fence(d, 0ULL);
     for (int i = 0; i < d->n_bos; i++) bo_free_one(d->rfd, &d->bos[i]);
     bo_free_one(d->rfd, &d->bo_code);
+    bo_free_one(d->rfd, &d->bo_ts);
+    free(d->ts_what);
+    free(d->ts_sum);
     bo_free_one(d->rfd, &d->bo_fence);
     bo_free_one(d->rfd, &d->bo_karg);
     bo_free_one(d->rfd, &d->bo_ib);
@@ -599,6 +662,7 @@ void drm_rt_sync(hsa_ctx *ctx) {
         submit_ib_range(d, d->ib_start, d->ib_pos);
     }
     wait_last_fence(d, target_seq);
+    if (d->ts_n) collect_timestamps(d);
     /* The GPU may still read the padding after the fence, so a short submission must not be written over at once */
     if (d->ib_pos > DRM_IB_DWORDS / 16u) d->ib_pos = 0;
     d->ib_start    = d->ib_pos;
@@ -619,12 +683,13 @@ void drm_rt_dispatch(hsa_ctx *ctx, int kid,
     const hsa_kernel_info *ki = &ctx->kernels[kid];
 
     /* Guard IB / kernarg ring overflow (rare — ring holds >8000 dispatches) */
-    if (d->ib_pos + 64u >= DRM_IB_DWORDS || d->karg_pos + HSA_KARG_STRIDE > DRM_KARG_BYTES) {
+    if (d->ib_pos + 96u >= DRM_IB_DWORDS || d->karg_pos + HSA_KARG_STRIDE > DRM_KARG_BYTES) {
         drm_rt_sync(ctx);
     }
 
     uint32_t *ib = d->ib_ptr;
     uint32_t *p  = &d->ib_pos;
+    bool ts_first = d->ts_what && d->ib_pos == d->ib_start;
 
     /* 1. Optional barrier BEFORE dispatch */
     if (barrier || ctx->need_sys_acq) {
@@ -638,6 +703,8 @@ void drm_rt_dispatch(hsa_ctx *ctx, int kid,
             emit_cs_barrier(ib, p, gcr);
         }
     }
+
+    if (ts_first) emit_timestamp(d, -1, 0, 0, 0);
 
     /* 2. Copy kernargs into ring slot (128-byte aligned) */
     uint8_t *ka_cpu = (uint8_t *)d->bo_karg.cpu + d->karg_pos;
@@ -676,4 +743,10 @@ void drm_rt_dispatch(hsa_ctx *ctx, int kid,
     ib[(*p)++] = gy;
     ib[(*p)++] = gz;
     ib[(*p)++] = 0x0000a045u; /* Exact RADV GFX1150 Wave32 COMPUTE_DISPATCH_INITIATOR */
+
+    if (d->ts_what) {
+        uint32_t nk[2] = { 0u, 0u };
+        if (strncmp(ki->name, "gemm_", 5) == 0 && args_sz >= 40u) memcpy(nk, (const uint8_t *)args + 32, 8);
+        emit_timestamp(d, kid, gx, nk[0], nk[1]);
+    }
 }

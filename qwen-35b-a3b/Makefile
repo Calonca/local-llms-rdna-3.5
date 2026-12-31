@@ -47,6 +47,9 @@ build/qwen4_vision.o: src/qwen4_vision.c src/qwen4_vision.h src/q4f_format.h src
 build/test_engine.o: src/test_engine.c src/qwen4_engine.h src/q4f_format.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
+build/bench_read.o: src/bench_read.c src/qwen4_engine.h src/qwen4_engine_internal.h src/q4f_format.h | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
 build/bench_kernels.o: src/bench_kernels.c $(COMMON)/hsa_rt.h src/q4f_format.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -73,6 +76,10 @@ build/qwen4-server: build/qwen4_server.o build/qwen4_vision.o build/http.o build
 
 build/test_engine: build/test_engine.o $(ENGINE_OBJS) | build
 	$(CC) $(CFLAGS) build/test_engine.o $(ENGINE_OBJS) -o build/test_engine $(LDFLAGS)
+
+# Reading speed, and the state after reading, to compare two builds
+build/bench_read: build/bench_read.o $(ENGINE_OBJS) | build
+	$(CC) $(CFLAGS) build/bench_read.o $(ENGINE_OBJS) -o build/bench_read $(LDFLAGS)
 
 build/bench_kernels: build/bench_kernels.o build/hsa_rt.o build/drm_rt.o | build
 	$(CC) $(CFLAGS) build/bench_kernels.o build/hsa_rt.o build/drm_rt.o -o build/bench_kernels $(LDFLAGS)
