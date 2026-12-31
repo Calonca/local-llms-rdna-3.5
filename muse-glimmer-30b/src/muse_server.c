@@ -605,7 +605,7 @@ static void usage(const char *name) {
         "  --ctx N           most tokens in a conversation (default 32768, at most 131072)\n"
         "  --alias NAME      the name of the model for the clients (default muse-glimmer-1.5)\n"
         "  --drafter FILE    a small model that guesses the next tokens, for faster writing\n"
-        "  --draft N         how many tokens it guesses at once, 1 to 15 (default 7)\n"
+        "  --draft N         the most tokens it guesses at once, 1 to 15 (default 15)\n"
         "  --kernels FILE    default build/muse_kernels.hsaco\n"
         "For requests that do not say it:\n"
         "  --temp X          0: always the most likely token (default 1)\n"
@@ -628,7 +628,7 @@ static double option(const char *name, const char *text, double least, double mo
 int main(int argc, char **argv) {
     const char *file = NULL, *kernels = "build/muse_kernels.hsaco", *drafter = NULL;
     int port = 9932;
-    uint32_t draft = 7;
+    uint32_t draft = 15;
     server s = { .name = "muse-glimmer-1.5", .ctx = 32768,
                  .sampling = { .temperature = 1, .top_k = 64, .top_p = 0.95f, .repeat_last = 256 } }; /* from the model file */
     for (int i = 1; i < argc; i++) {

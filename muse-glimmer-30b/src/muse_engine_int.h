@@ -49,6 +49,7 @@ enum { MUSE_MAX_CANDIDATES = 2176 };
 typedef struct {
     int32_t        id;
     int            n;
+    float          sure; /* the drafter's chance for its most likely token, at temperature 1 */
     muse_candidate from[MUSE_DRAFT_TOP];
 } muse_draft;
 
@@ -72,7 +73,6 @@ struct muse_engine {
     uint32_t  max_batch; /* 256, or 16 if a matrix has only the kernel for one token */
     /* Attention, for layers with a window and for the others */
     int k_window[ATTN_KINDS], k_global[ATTN_KINDS];
-    int k_embed, k_store_kv, k_join_parts, k_add_norm, k_silu_mul;
     int k_attn_few; /* 2 to 16 tokens with more keys, for both */
     int k_embed, k_store_kv, k_join_parts, k_add_norm, k_silu_mul;
     int k_rough, k_rough_many, k_select, k_exact[MUSE_N_TYPES]; /* the output layer */
@@ -129,9 +129,11 @@ struct muse_engine {
      * out_pos, and n_ahead guesses. They count as read when the text gets the same tokens. */
     muse_drafter *drafter;       /* NULL: none */
     uint32_t      n_draft;       /* guesses at once */
+    uint32_t      least_draft;   /* after so many guesses, muse_guess stops when the chance that all are right */
+    float         draft_limit;   /* falls below this */
     uint32_t      n_ahead;
     muse_draft    draft[MUSE_MAX_DRAFT];
-    int         (*guess)(muse_engine *e, int32_t token, uint32_t n); /* muse_guess. The tests replace it. */
+    int         (*guess)(muse_engine *e, int32_t token, uint32_t n); /* muse_guess. The tests replace it. Returns the number of guesses, or -1. */
     bool          picked;        /* muse_engine_next was called after the last muse_engine_read */
     muse_sampling sampling;      /* of that call */
     uint64_t      draft_random;  /* 0: not set yet for this text */

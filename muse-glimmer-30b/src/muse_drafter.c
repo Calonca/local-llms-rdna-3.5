@@ -286,12 +286,18 @@ static int keep_best(muse_candidate *c, int n, int k) {
 /* The selector: how likely a token is also depends on the one before it. The value of token b after token a
  * is the plain output for b + the sum of before[a] * gate * after[b]. The chances come from this sum as it
  * is: the scale and the limit of the big model's output do not belong to the drafter. This walks through the guesses, and
- * picks one after the other as the big model would, so that it agrees with most of them. */
+ * picks one after the other as the big model would, so that it agrees with most of them.
+ *
+ * It stops when a guess would hardly be used: only if all guesses before it are right, too. The chance for that is
+ * about the product of the drafter's own chances. This is decided before the token is drawn. With the drawn
+ * token in the decision, the text would no longer have the chances of the big model.
+ * Returns the number of guesses, or -1. */
 int muse_guess(muse_engine *e, int32_t token, uint32_t n) {
     const muse_drafter *d = e->drafter;
     forward(e, token, n);
     muse_find_candidates(e, n);
     int32_t last = token;
+    float used = 1; /* the chance that all guesses so far are right */
     for (uint32_t t = 0; t < n; t++) {
         muse_candidate c[MUSE_MAX_CANDIDATES];
         const uint16_t *a = d->before + (size_t)last * DRAFTER_RANK;
@@ -305,6 +311,11 @@ int muse_guess(muse_engine *e, int32_t token, uint32_t n) {
             c[i].logit = sum;
         }
         muse_sort_candidates(c, k);
+        float all = 0;
+        for (int i = 0; i < k; i++) all += expf(c[i].logit - c[0].logit);
+        e->draft[t].sure = 1 / all;
+        used /= all;
+        if (t >= e->least_draft && used < e->draft_limit) return (int)t;
         k = muse_apply_sampling(e, c, k, e->pos + 1 + t, &e->sampling);
         if (k == 0) return -1;
         muse_draft *out = &e->draft[t];
@@ -312,5 +323,5 @@ int muse_guess(muse_engine *e, int32_t token, uint32_t n) {
         out->n = k;
         out->id = last = e->tokens[e->pos + 1 + t] = muse_pick(c, k, &e->draft_random);
     }
-    return 0;
+    return (int)n;
 }

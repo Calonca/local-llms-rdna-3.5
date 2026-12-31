@@ -57,7 +57,7 @@ The drafter for this model is Meta's DFlash 2, `dflash-Muse-Glimmer-1.5-30B-INT4
 build/muse_server --drafter dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf
 ```
 
-`build/muse_run` has the same option. `--draft N` sets how many tokens are guessed at once, from 1 to 15. The default is 7.
+`build/muse_run` has the same option. The drafter also says how likely each of its guesses is. If it is unsure, the big model gets only 5 guesses, and up to 15 if it is sure. `--draft N` sets a lower limit than 15.
 
 Writing speed in tokens per second on a Radeon 890M, with `Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf`. Each number is the mean of two runs of 100 tokens after a short prompt:
 

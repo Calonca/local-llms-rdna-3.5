@@ -241,7 +241,8 @@ static void test_drafter_calculation(made_model *m) {
     e->pos = TEXT;
     static float want[GUESSES * WIDTH];
     drafter_block(e, c, 5, TEXT, GUESSES, want);
-    ok = muse_guess(e, 5, GUESSES) == 0;
+    e->draft_limit = 0; /* do not stop early */
+    ok = muse_guess(e, 5, GUESSES) == GUESSES;
     double hidden = 0;
     for (int t = 0; t < GUESSES; t++) hidden = fmax(hidden, difference(e->out + t * WIDTH, want + t * WIDTH, WIDTH));
     report("  its output for a block", ok ? hidden : INFINITY, 0.05, "largest difference");
@@ -274,6 +275,19 @@ static void test_drafter_calculation(made_model *m) {
     report("  its guesses", wrong, 0, "wrong");
     report("  guesses that depend on the one before", changed == 0, 0, "none");
 
+    /* It stops before the guess that brings the chance of all of them below the limit, but not too early */
+    double all = 0, used = 1;
+    for (int k = 0; k < MUSE_DRAFT_TOP; k++) all += exp(first[k].logit - first[0].logit);
+    report("  how sure it is", fabs(e->draft[0].sure - 1 / all), 1e-4, "difference");
+    for (int t = 0; t < 4; t++) used *= e->draft[t].sure;
+    int stops = 0;
+    e->least_draft = 0; e->draft_limit = (float)(used * 1.001); stops += muse_guess(e, 5, GUESSES) != 3;
+    e->draft_limit = (float)(used * 0.999); stops += muse_guess(e, 5, GUESSES) < 4;
+    e->draft_limit = 2; e->least_draft = 5; stops += muse_guess(e, 5, GUESSES) != 5;
+    e->least_draft = 0; stops += muse_guess(e, 5, GUESSES) != 0;
+    e->draft_limit = 0;
+    report("  it stops when it is unsure", stops, 0, "wrong");
+
     /* With a temperature, guesses are drawn from the softmax of the same values. Other chances would not
      * spoil the text, but fewer guesses would be right. */
     const float warm = (first[0].logit - first[4].logit) / 2; /* so that several have a chance */
@@ -281,7 +295,7 @@ static void test_drafter_calculation(made_model *m) {
     for (int k = 0; k < MUSE_DRAFT_TOP; k++) total += exp((first[k].logit - first[0].logit) / warm);
     e->sampling = (muse_sampling){ .temperature = warm };
     e->draft_random = 42;
-    ok = muse_guess(e, 5, GUESSES) == 0 && e->draft[0].n == MUSE_DRAFT_TOP;
+    ok = muse_guess(e, 5, GUESSES) == GUESSES && e->draft[0].n == MUSE_DRAFT_TOP;
     for (int k = 0; k < MUSE_DRAFT_TOP && ok; k++) {
         int i = 0;
         while (i < MUSE_DRAFT_TOP && e->draft[0].from[i].id != first[k].id) i++;
@@ -308,7 +322,7 @@ static int known_guess(muse_engine *e, int32_t token, uint32_t n) {
         e->draft[t] = (muse_draft){ .id = id, .n = 1, .from = { { .id = id, .chance = 1 } } };
         e->tokens[p] = id;
     }
-    return 0;
+    return (int)n;
 }
 
 /* Writes up to `to`, always the most likely token */
@@ -428,7 +442,7 @@ static void test_ahead_no_trace(void) {
     }
     report("  keys and values of the text", differ, 0, "different");
     static float hidden[2][3 * WIDTH];
-    for (int i = 0; i < 2; i++) { ok = ok && muse_guess(e[i], 5, 3) == 0; memcpy(hidden[i], e[i]->out, sizeof(hidden[i])); }
+    for (int i = 0; i < 2; i++) { ok = ok && muse_guess(e[i], 5, 3) == 3; memcpy(hidden[i], e[i]->out, sizeof(hidden[i])); }
     report("  what the drafter sees", !ok || memcmp(hidden[0], hidden[1], sizeof(hidden[0])) != 0, 0, "different");
 
     /* The guesses at the end have overwritten the oldest tokens, whether they were right or not. A text that

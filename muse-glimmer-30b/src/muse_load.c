@@ -290,10 +290,14 @@ static bool load_all(muse_engine *e, const muse_load_opts *opts) {
     e->max_outputs = 1;
     if (opts->drafter_path) {
         if (muse_drafter_open(e, opts->drafter_path) != 0) return false;
-        e->n_draft = opts->n_draft ? opts->n_draft : 7;
+        e->n_draft = opts->n_draft ? opts->n_draft : MUSE_MAX_DRAFT;
         if (e->n_draft > MUSE_MAX_DRAFT) e->n_draft = MUSE_MAX_DRAFT;
+        /* Up to 8 tokens, so 7 guesses, go through the same kernels. More are worth it only if the drafter is sure. */
+        e->least_draft = 5;
+        e->draft_limit = 0.4f;
         e->max_outputs = e->n_draft + 1;
     }
+    if (opts->n_outputs > e->max_outputs) e->max_outputs = opts->n_outputs < MUSE_MAX_BATCH ? opts->n_outputs : MUSE_MAX_BATCH;
     if (!(e->tokens = malloc(e->max_ctx * sizeof(int32_t)))) return false;
 
     if (!(e->t_embd = find_tensor(e, "token_embd.weight", g->n_vocab, e->D)) ||
